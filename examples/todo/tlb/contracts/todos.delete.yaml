@@ -1,0 +1,19 @@
+id: todos.delete
+version: 1
+match:
+  method: DELETE
+  path: /todos/{id}
+auth: user
+input:
+  path:
+    type: object
+    properties:
+      id: { type: integer }
+steps:
+  - name: gone
+    sql: DELETE FROM todos WHERE id = :id AND owner_id = :auth_user RETURNING id
+    expect: one
+output:
+  status: 204
+tables:
+  writes: [todos]

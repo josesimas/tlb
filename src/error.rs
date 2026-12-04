@@ -1,0 +1,60 @@
+//! What a client is told when a call doesn't work: a status and one JSON envelope.
+
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiError {
+    pub status: u16,
+    pub code: &'static str,
+    pub message: String,
+    /// More about the failure, such as each input error.
+    pub details: Option<Value>,
+}
+
+impl ApiError {
+    pub fn new(status: u16, code: &'static str, message: impl Into<String>) -> ApiError {
+        ApiError {
+            status,
+            code,
+            message: message.into(),
+            details: None,
+        }
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> ApiError {
+        ApiError::new(400, "bad_request", message)
+    }
+
+    pub fn unauthenticated() -> ApiError {
+        ApiError::new(401, "unauthenticated", "This endpoint needs a signed-in caller.")
+    }
+
+    pub fn unknown_route(method: &str, path: &str) -> ApiError {
+        ApiError::new(404, "unknown_route", format!("No endpoint {method} {path}."))
+    }
+
+    pub fn not_found() -> ApiError {
+        ApiError::new(404, "not_found", "Nothing matches.")
+    }
+
+    pub fn invalid_input(errors: Vec<Value>) -> ApiError {
+        ApiError {
+            status: 422,
+            code: "invalid_input",
+            message: "The input doesn't fit this endpoint.".into(),
+            details: Some(Value::Array(errors)),
+        }
+    }
+
+    pub fn internal(message: impl Into<String>) -> ApiError {
+        ApiError::new(500, "internal", message)
+    }
+
+    pub fn body(&self) -> Value {
+        let mut error = json!({ "code": self.code, "message": self.message });
+        if let Some(details) = &self.details {
+            error["details"] = details.clone();
+        }
+        json!({ "error": error })
+    }
+}

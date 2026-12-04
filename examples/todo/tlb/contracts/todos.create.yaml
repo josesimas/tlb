@@ -1,0 +1,27 @@
+id: todos.create
+version: 1
+match:
+  method: POST
+  path: /todos
+auth: user
+input:
+  body:
+    type: object
+    required: [title]
+    additionalProperties: false
+    properties:
+      title: { type: string, minLength: 1, maxLength: 500 }
+      done: { type: boolean, default: false }
+steps:
+  - name: row
+    sql: >
+      INSERT INTO todos (title, done, owner_id)
+      VALUES (:title, :done, :auth_user)
+      RETURNING id, title, done, created_at
+    expect: one
+    columns: { done: boolean }
+output:
+  status: 201
+  body: $row
+tables:
+  writes: [todos]

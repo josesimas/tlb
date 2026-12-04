@@ -259,6 +259,7 @@ steps:
       VALUES (:title, :done, :auth_user)
       RETURNING id, title, done, created_at
     expect: one                 # one | optional | many | none
+    columns: { done: boolean }  # SQLite stores 0 and 1; answer true and false
 output:
   status: 201
   body: $row
@@ -278,7 +279,7 @@ provenance:
 | `match` | Method and path template. One contract per pair. |
 | `auth` | `public`, `user`, or a role from the policy. |
 | `input` | JSON Schemas for path, query and body. Everything not listed is rejected. |
-| `steps` | SQL statements with named parameters, run in order in one transaction. A later step can use an earlier step's result. |
+| `steps` | SQL statements with named parameters, run in order in one transaction. A step that gives a single row passes its values on to later steps as `:{step}_{column}`. `columns` says how to present values SQLite has no type for (`boolean`, `json`). |
 | `output` | The status and a mapping from step results to the response body. |
 | `tables` | What the contract reads and writes, and the hash of their layout when it was compiled. |
 | `provenance` | Where it came from, including the TUD operation, so a compilation that fails verification can be undone together with its schema change. |

@@ -1,0 +1,26 @@
+id: todos.list
+version: 1
+match:
+  method: GET
+  path: /todos
+auth: user
+input:
+  query:
+    type: object
+    additionalProperties: false
+    properties:
+      done: { type: boolean }
+      limit: { type: integer, minimum: 1, maximum: 200, default: 50 }
+steps:
+  - name: rows
+    sql: >
+      SELECT id, title, done, created_at FROM todos
+      WHERE owner_id = :auth_user AND (:done IS NULL OR done = :done)
+      ORDER BY id DESC
+      LIMIT :limit
+    expect: many
+    columns: { done: boolean }
+output:
+  body: $rows
+tables:
+  reads: [todos]

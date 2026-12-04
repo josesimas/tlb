@@ -1,0 +1,32 @@
+id: todos.update
+version: 1
+match:
+  method: PATCH
+  path: /todos/{id}
+auth: user
+input:
+  path:
+    type: object
+    properties:
+      id: { type: integer }
+  body:
+    type: object
+    additionalProperties: false
+    minProperties: 1
+    properties:
+      title: { type: string, minLength: 1, maxLength: 500 }
+      done: { type: boolean }
+steps:
+  - name: row
+    # A field that wasn't sent is bound as NULL and keeps its value.
+    sql: >
+      UPDATE todos
+      SET title = coalesce(:title, title), done = coalesce(:done, done)
+      WHERE id = :id AND owner_id = :auth_user
+      RETURNING id, title, done, created_at
+    expect: one
+    columns: { done: boolean }
+output:
+  body: $row
+tables:
+  writes: [todos]

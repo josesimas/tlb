@@ -1,0 +1,18 @@
+id: todos.summary
+version: 1
+match:
+  method: GET
+  path: /todos/summary
+auth: user
+steps:
+  - name: counts
+    sql: >
+      SELECT count(*) AS total, coalesce(sum(done), 0) AS done
+      FROM todos WHERE owner_id = :auth_user
+    expect: one
+output:
+  body:
+    total: $counts.total
+    done: $counts.done
+tables:
+  reads: [todos]

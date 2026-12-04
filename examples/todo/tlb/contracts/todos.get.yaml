@@ -1,0 +1,22 @@
+id: todos.get
+version: 1
+match:
+  method: GET
+  path: /todos/{id}
+auth: user
+input:
+  path:
+    type: object
+    properties:
+      id: { type: integer }
+steps:
+  - name: row
+    sql: >
+      SELECT id, title, done, created_at FROM todos
+      WHERE id = :id AND owner_id = :auth_user
+    expect: one
+    columns: { done: boolean }
+output:
+  body: $row
+tables:
+  reads: [todos]
