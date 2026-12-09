@@ -1,0 +1,20 @@
+id: orders.pay
+match:
+  method: POST
+  path: /orders/{id}/pay
+input:
+  path:
+    type: object
+    properties:
+      id: { type: integer }
+steps:
+  - name: order
+    expect: one
+    sql: >
+      UPDATE orders SET status = 'paid'
+      WHERE id = :id AND owner_id = :auth_user AND status = 'open'
+      RETURNING id, item, total, status
+output:
+  body: $order
+tables:
+  writes: [orders]

@@ -13,7 +13,8 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde_json::{Map, Value};
 
-use crate::contract::{ColumnType, Expect, Step};
+use crate::contract::{AUTH_PREFIX, AUTH_ROLE, AUTH_USER, ColumnType, Expect, Run, Step};
+use crate::script::{self, ScriptError};
 
 /// How long a statement waits for another writer (TUD compiling, say) before giving up.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -21,6 +22,8 @@ const READERS: usize = 4;
 
 #[derive(Debug)]
 pub enum StoreError {
+    /// A script refused the call.
+    Refused { status: u16, code: String, message: String },
     /// A step that expects one row found none.
     NotFound { step: String },
     /// A constraint of the schema refused the change.
@@ -36,6 +39,7 @@ pub enum StoreError {
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            StoreError::Refused { code, message, .. } => write!(f, "refused ({code}): {message}"),
             StoreError::NotFound { step } => write!(f, "step {step} found no row"),
             StoreError::Constraint(m) => write!(f, "{m}"),
             StoreError::Busy => write!(f, "the database is busy"),
@@ -255,6 +259,20 @@ impl SqliteStore {
         steps
             .iter()
             .map(|step| {
+                // A script has no statement of its own; the ones it calls are steps too.
+                if step.script.is_some() {
+                    return Ok(StatementInfo {
+                        params: Vec::new(),
+                        read_only: true,
+                        columns: Vec::new(),
+                        booleans: Vec::new(),
+                        plain: Vec::new(),
+                        declared: BTreeMap::new(),
+                        reads: BTreeSet::new(),
+                        writes: BTreeSet::new(),
+                        updates: BTreeSet::new(),
+                    });
+                }
                 single_statement(&step.sql)
                     .map_err(|m| StoreError::Failed(format!("step {}: {m}", step.name)))?;
                 db.guarded(|conn| -> Result<StatementInfo, StoreError> {
@@ -396,6 +414,7 @@ impl SqliteStore {
             Ok(results) => Ok(serde_json::to_string(&results).unwrap_or_default()),
             Err(StoreError::NotFound { .. }) => Ok("not found".to_string()),
             Err(StoreError::Constraint(_)) => Ok("refused by a constraint".to_string()),
+            Err(StoreError::Refused { code, .. }) => Ok(format!("refused: {code}")),
             Err(e) => Err(format!("it fails when another caller runs it: {e}")),
         };
 
@@ -444,6 +463,27 @@ impl SqliteStore {
             return Err("what another caller gets back depends on rows they don't own".into());
         }
         Ok(())
+    }
+
+    /// The statements that make the tables and indexes contracts can use, in the order they
+    /// were made.
+    pub fn schema_sql(&self) -> Result<Vec<String>, StoreError> {
+        let db = self.writer();
+        let mut stmt = db.conn.prepare(
+            "SELECT name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL \
+             ORDER BY type = 'table' DESC, rowid",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        })?;
+        let mut statements = Vec::new();
+        for row in rows {
+            let (name, table, sql) = row?;
+            if !is_internal(&name) && !is_internal(&table) {
+                statements.push(sql);
+            }
+        }
+        Ok(statements)
     }
 
     /// A fingerprint of the layout of `tables` (and their indexes), which changes when the
@@ -538,53 +578,17 @@ fn run_steps(
     // What earlier single-row steps found, for later ones to bind.
     let mut found: BTreeMap<String, Value> = BTreeMap::new();
     for step in steps {
-        let mut stmt = conn.prepare_cached(&step.sql)?;
-        for i in 1..=stmt.parameter_count() {
-            let name = stmt
-                .parameter_name(i)
-                .map(|n| n[1..].to_string())
-                .unwrap_or_default();
-            let value = params.get(&name).or_else(|| found.get(&name)).ok_or_else(|| {
-                StoreError::Failed(format!("step {} binds :{name}, which has no value", step.name))
-            })?;
-            stmt.raw_bind_parameter(i, to_sql(value))?;
+        // A called statement waits for a script to ask.
+        if step.run == Run::Called {
+            continue;
         }
-        let columns: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
-        let mut out = Vec::new();
-        let mut rows = stmt.raw_query();
-        while let Some(row) = rows.next()? {
-            if step.expect == Expect::None {
-                continue;
-            }
-            let mut object = Map::new();
-            for (i, column) in columns.iter().enumerate() {
-                let value = from_sql(row.get_ref(i)?, step.columns.get(column).copied());
-                object.insert(column.clone(), value);
-            }
-            out.push(Value::Object(object));
-        }
-        let result = match step.expect {
-            Expect::None => Value::Null,
-            Expect::Many => Value::Array(out),
-            Expect::One | Expect::Optional => {
-                if out.len() > 1 {
-                    return Err(StoreError::Failed(format!(
-                        "step {} expects one row and got {}",
-                        step.name,
-                        out.len()
-                    )));
-                }
-                let row = out.pop();
-                if row.is_none() && step.expect == Expect::One {
-                    return Err(StoreError::NotFound {
-                        step: step.name.clone(),
-                    });
-                }
-                for column in &columns {
-                    let value = row.as_ref().map_or(Value::Null, |r| r[column].clone());
-                    found.insert(format!("{}_{column}", step.name), value);
-                }
-                row.unwrap_or(Value::Null)
+        let result = match &step.script {
+            Some(source) => run_script(conn, steps, step, source, params)?,
+            None => {
+                let value_of = |name: &str| params.get(name).or_else(|| found.get(name)).cloned();
+                let (result, row) = run_one(conn, step, &value_of)?;
+                found.extend(row);
+                result
             }
         };
         results.insert(step.name.clone(), result);
@@ -592,7 +596,121 @@ fn run_steps(
     Ok(results)
 }
 
-/// A JSON value as SQLite stores it: true and false as 1 and 0, objects and arrays as JSON text.
+/// Runs a script step. The statements it calls run on the same connection, inside the same
+/// transaction, with the values it gives them and the caller the gateway vouches for.
+fn run_script(
+    conn: &Connection,
+    steps: &[Step],
+    step: &Step,
+    source: &str,
+    params: &BTreeMap<String, Value>,
+) -> Result<Value, StoreError> {
+    let input: Map<String, Value> = params
+        .iter()
+        .filter(|(name, _)| !name.starts_with(AUTH_PREFIX))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let auth = serde_json::json!({ "user": params.get(AUTH_USER), "role": params.get(AUTH_ROLE) });
+    // What really went wrong in a statement, which the script only hears about.
+    let mut went_wrong: Option<StoreError> = None;
+    let outcome = {
+        let mut call = |name: &str, given: Map<String, Value>| -> Result<Value, String> {
+            let Some(called) = steps
+                .iter()
+                .find(|s| s.name == name && s.run == Run::Called && s.script.is_none())
+            else {
+                return Err(format!("no statement called {name} is marked `run: called`"));
+            };
+            if let Some(name) = given.keys().find(|name| name.starts_with(AUTH_PREFIX)) {
+                return Err(format!("{name} is the gateway's to say, not the script's"));
+            }
+            let value_of = |name: &str| match name.starts_with(AUTH_PREFIX) {
+                true => params.get(name).cloned(),
+                false => given.get(name).cloned(),
+            };
+            match run_one(conn, called, &value_of) {
+                Ok((result, _)) => Ok(result),
+                Err(e) => {
+                    let said = e.to_string();
+                    went_wrong = Some(e);
+                    Err(said)
+                }
+            }
+        };
+        script::run(source, &Value::Object(input), &auth, &mut call)
+    };
+    outcome.map_err(|e| match e {
+        ScriptError::Refused { status, code, message } => {
+            StoreError::Refused { status, code, message }
+        }
+        ScriptError::Statement => went_wrong.unwrap_or_else(|| {
+            StoreError::Failed(format!("step {}: a statement failed", step.name))
+        }),
+        ScriptError::Broken(m) => StoreError::Failed(format!("step {}: {m}", step.name)),
+    })
+}
+
+/// Runs one statement. Gives its result, and for a single row its values under the names
+/// later steps bind them by: `{step}_{column}`.
+fn run_one(
+    conn: &Connection,
+    step: &Step,
+    value_of: &dyn Fn(&str) -> Option<Value>,
+) -> Result<(Value, Vec<(String, Value)>), StoreError> {
+    let mut stmt = conn.prepare_cached(&step.sql)?;
+    for i in 1..=stmt.parameter_count() {
+        let name = stmt
+            .parameter_name(i)
+            .map(|n| n[1..].to_string())
+            .unwrap_or_default();
+        let value = value_of(&name).ok_or_else(|| {
+            StoreError::Failed(format!("step {} binds :{name}, which has no value", step.name))
+        })?;
+        stmt.raw_bind_parameter(i, to_sql(&value))?;
+    }
+    let columns: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
+    let mut out = Vec::new();
+    let mut rows = stmt.raw_query();
+    while let Some(row) = rows.next()? {
+        if step.expect == Expect::None {
+            continue;
+        }
+        let mut object = Map::new();
+        for (i, column) in columns.iter().enumerate() {
+            let value = from_sql(row.get_ref(i)?, step.columns.get(column).copied());
+            object.insert(column.clone(), value);
+        }
+        out.push(Value::Object(object));
+    }
+    Ok(match step.expect {
+        Expect::None => (Value::Null, Vec::new()),
+        Expect::Many => (Value::Array(out), Vec::new()),
+        Expect::One | Expect::Optional => {
+            if out.len() > 1 {
+                return Err(StoreError::Failed(format!(
+                    "step {} expects one row and got {}",
+                    step.name,
+                    out.len()
+                )));
+            }
+            let row = out.pop();
+            if row.is_none() && step.expect == Expect::One {
+                return Err(StoreError::NotFound {
+                    step: step.name.clone(),
+                });
+            }
+            let found = columns
+                .iter()
+                .map(|column| {
+                    let value = row.as_ref().map_or(Value::Null, |r| r[column].clone());
+                    (format!("{}_{column}", step.name), value)
+                })
+                .collect();
+            (row.unwrap_or(Value::Null), found)
+        }
+    })
+}
+
 fn to_sql(value: &Value) -> rusqlite::types::Value {
     use rusqlite::types::Value as Sql;
     match value {
@@ -716,6 +834,8 @@ pub(crate) mod tests {
         Step {
             name: "row".into(),
             sql: sql.into(),
+            script: None,
+            run: Run::Turn,
             expect,
             columns: BTreeMap::new(),
         }

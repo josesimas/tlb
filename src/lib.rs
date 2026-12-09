@@ -5,12 +5,14 @@
 pub mod auth;
 pub mod compiler;
 pub mod contract;
+pub mod eject;
 pub mod error;
 pub mod executor;
 pub mod explore;
 pub mod openapi;
 pub mod policy;
 pub mod registry;
+pub mod script;
 pub mod server;
 pub mod store;
 pub mod usage;

@@ -93,6 +93,17 @@ impl Explore {
             let (endpoint, path_values) = registry
                 .find(&request.method, &request.path)
                 .ok_or_else(|| ApiError::unknown_route(&request.method, &request.path))?;
+            // The compiler writes statements; what a person wrote as a script is theirs to grow.
+            if endpoint.contract.steps.iter().any(|s| s.script.is_some()) {
+                return Err(ApiError::new(
+                    422,
+                    "unsupported",
+                    format!(
+                        "{} has a script, so it is extended by editing it, not by a request.",
+                        endpoint.contract.label()
+                    ),
+                ));
+            }
             (Shape::within(request, endpoint, path_values)?, endpoint.contract.clone())
         };
         self.make(app, request, hints, shape, Some(previous))
@@ -332,6 +343,10 @@ impl Explore {
         plan: Plan,
         previous: Option<Contract>,
     ) -> Result<(), String> {
+        // The compiler is asked for statements. Anything else in a plan wasn't asked for.
+        if plan.steps.iter().any(|s| s.script.is_some() || s.run != crate::contract::Run::Turn) {
+            return Err("the plan has a script, and the compiler writes only statements".into());
+        }
         let plan_ddl_empty = plan.ddl.is_empty();
         let mut steps = plan.steps;
         // SQLite has no booleans. A column named like a boolean of the input or of the expected

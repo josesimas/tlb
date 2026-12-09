@@ -847,6 +847,20 @@ where untrusted tenants share a process.
 A useful sign that this tier is needed is a rising count of `needs_rule` refusals whose rule
 exists but can't be expressed in SQL.
 
+As built (phase 4): `rquickjs` builds and runs on Windows with MSVC, so it is the engine. A
+script step is the body of a function given `input`, `auth`, `db.run(step, values)` and
+`fail(status, code, message)`. Statements marked `run: called` are the only ones a script can
+run; they are prepared under the guard and reported to the verifier like any step, and their
+`:auth_` parameters are bound by the gateway whatever the script passes. A run is one
+transaction with a 2 second and 16 MB limit, and the stranger test of
+[8.2](#82-verification) runs the script as well. Two things are left out: `fetch`, because a
+side effect inside a transaction that verification replays needs its own design, and scripts
+written by the compiler, because TUD's `prepare` returns statements only.
+
+`tlb eject` writes one handler per contract into a plain Axum project with the schema as a
+migration. The policy is evaluated once and written into each handler. Scripts are not
+translated: the handler keeps the script as a comment and answers 501.
+
 ## 13. Build order
 
 | Phase | In TUD | In TLB | Proves |

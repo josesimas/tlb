@@ -1,0 +1,47 @@
+# A guard between two writes: more than a list of statements can say, so the contract has a
+# script. The script decides; the statements it may run are the ones declared here, checked
+# like any others, and the whole call is one transaction.
+id: orders.refund
+match:
+  method: POST
+  path: /orders/{id}/refund
+input:
+  path:
+    type: object
+    properties:
+      id: { type: integer }
+  body:
+    type: object
+    additionalProperties: false
+    properties:
+      reason: { type: string, maxLength: 200 }
+steps:
+  - name: order
+    run: called
+    expect: optional
+    sql: SELECT id, total, status FROM orders WHERE id = :id AND owner_id = :auth_user
+  - name: mark_refunded
+    run: called
+    expect: none
+    sql: UPDATE orders SET status = 'refunded' WHERE id = :id AND owner_id = :auth_user
+  - name: add_refund
+    run: called
+    expect: one
+    sql: >
+      INSERT INTO refunds (order_id, amount, reason, owner_id)
+      VALUES (:order_id, :amount, :reason, :auth_user)
+      RETURNING id, order_id, amount, reason, created_at
+  - name: refund
+    script: |
+      const order = db.run("order", { id: input.id });
+      if (!order) fail(404, "not_found", "Nothing matches.");
+      if (order.status === "refunded") fail(409, "already_refunded", "This order was refunded before.");
+      if (order.status !== "paid") fail(409, "not_paid", "Only a paid order can be refunded.");
+      db.run("mark_refunded", { id: order.id });
+      return db.run("add_refund", { order_id: order.id, amount: order.total, reason: input.reason });
+output:
+  status: 201
+  body: $refund
+tables:
+  reads: [orders]
+  writes: [orders, refunds]

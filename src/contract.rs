@@ -138,13 +138,38 @@ pub struct Input {
 #[serde(deny_unknown_fields)]
 pub struct Step {
     pub name: String,
-    /// One SQL statement with named parameters (`:title`).
+    /// One SQL statement with named parameters (`:title`). A step has this or `script`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sql: String,
+    /// The body of a JavaScript function, for what SQL is awkward at. It gets `input`, `auth`,
+    /// `db.run(step, values)` for the statements of this contract marked `run: called`, and
+    /// `fail(status, code, message)`; what it returns is the step's result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    /// When a statement runs: in its turn, or only when a script calls it.
+    #[serde(default, skip_serializing_if = "Run::is_in_turn")]
+    pub run: Run,
     #[serde(default)]
     pub expect: Expect,
     /// How to present columns SQLite has no type for: `done: boolean`, `tags: json`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub columns: BTreeMap<String, ColumnType>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Run {
+    /// With the other steps, in order.
+    #[default]
+    Turn,
+    /// Only when a script asks for it with `db.run`, with the values the script gives.
+    Called,
+}
+
+impl Run {
+    fn is_in_turn(&self) -> bool {
+        *self == Run::Turn
+    }
 }
 
 /// How many rows a step should give, and so the shape of its result.

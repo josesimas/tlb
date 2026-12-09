@@ -109,6 +109,45 @@ missing required field or a bad value stays a 422. Frozen, nothing is ever exten
 - [sdk/tlb.ts](sdk/tlb.ts) is a small fetch client that sends the hints and the token and turns
   error answers into a `TlbError` with its code.
 
+### Logic beyond SQL
+
+A step can be a script instead of a statement: the body of a JavaScript function, for a guard
+between two writes or a decision SQL is awkward at. [examples/shop](examples/shop) refunds an
+order only if it was paid:
+
+```yaml
+steps:
+  - name: order
+    run: called            # runs only when the script asks, with the values it gives
+    expect: optional
+    sql: SELECT id, total, status FROM orders WHERE id = :id AND owner_id = :auth_user
+  # ... mark_refunded and add_refund, also `run: called`
+  - name: refund
+    script: |
+      const order = db.run("order", { id: input.id });
+      if (!order) fail(404, "not_found", "Nothing matches.");
+      if (order.status !== "paid") fail(409, "not_paid", "Only a paid order can be refunded.");
+      db.run("mark_refunded", { id: order.id });
+      return db.run("add_refund", { order_id: order.id, amount: order.total, reason: input.reason });
+```
+
+A script gets `input` (already checked against the schemas), `auth` (`user` and `role`),
+`db.run` for the statements of its own contract and `fail(status, code, message)`. It can reach
+nothing else: no files, no network, no other SQL. The statements are checked like any others,
+the caller they bind is the gateway's and not the script's to say, the whole call is one
+transaction that is undone if the script refuses or throws, and a run gets 2 seconds and 16 MB.
+The stranger test runs scripts too. Scripts are written by a person: the compiler writes only
+statements, and a contract with a script is not extended by a request.
+
+### Leaving
+
+`tlb eject <folder>` writes the contracts out as an ordinary Axum project: one handler per
+contract with its SQL and input schemas in plain sight, a small support module, and the schema
+as a migration. The result needs neither TLB nor TUD nor a model, and answers the same requests
+the same way. The policy is applied once, at eject time, and becomes the first line of each
+handler. A script isn't translated: its handler holds the script as a comment and answers 501
+until it is written in Rust.
+
 ### Hints
 
 Two optional headers help the first call: `TLB-Intent` (a sentence on what the call should do)
@@ -126,4 +165,6 @@ server side go in `tlb/app.md`.
   with doesn't extend it: hints are only read when something is compiled.
 - **Types from types.** The SDK takes the expected response as a JSON Schema; it doesn't derive
   one from a TypeScript type.
-- **Logic beyond SQL, and `tlb eject`.** Phase 4 of the build order in the design.
+- **Scripts from the compiler.** TUD's `prepare` returns statements only, so a script is always
+  written by hand. Scripts also have no `fetch`: they can't call other services yet.
+- **Undo for served writes.** Rows written through contracts are outside TUD's journal.

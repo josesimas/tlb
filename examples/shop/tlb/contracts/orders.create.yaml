@@ -1,0 +1,23 @@
+id: orders.create
+match:
+  method: POST
+  path: /orders
+input:
+  body:
+    type: object
+    required: [item, total]
+    additionalProperties: false
+    properties:
+      item: { type: string, minLength: 1 }
+      total: { type: number, minimum: 0 }
+steps:
+  - name: order
+    expect: one
+    sql: >
+      INSERT INTO orders (item, total, owner_id) VALUES (:item, :total, :auth_user)
+      RETURNING id, item, total, status
+output:
+  status: 201
+  body: $order
+tables:
+  writes: [orders]

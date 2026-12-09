@@ -13,6 +13,23 @@ pub struct ApiError {
     pub did_you_mean: Option<String>,
 }
 
+/// A code a script made up, kept for as long as the process runs. Scripts are written by
+/// people, so there are only so many.
+pub fn code(text: &str) -> &'static str {
+    static CODES: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut codes = CODES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = codes.get(text) {
+        return known;
+    }
+    if codes.len() >= 1024 {
+        return "refused";
+    }
+    let kept: &'static str = Box::leak(text.to_string().into_boxed_str());
+    codes.insert(kept);
+    kept
+}
+
 impl ApiError {
     pub fn new(status: u16, code: &'static str, message: impl Into<String>) -> ApiError {
         ApiError {

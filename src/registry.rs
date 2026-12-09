@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use jsonschema::Validator;
 use serde_json::Value;
 
-use crate::contract::{AUTH_PREFIX, AUTH_ROLE, AUTH_USER, Auth, Contract, Expect};
+use crate::contract::{AUTH_PREFIX, AUTH_ROLE, AUTH_USER, Auth, Contract, Expect, Run};
 use crate::store::SqliteStore;
 
 /// A path template such as `/todos/{id}`.
@@ -337,13 +337,39 @@ fn check(contract: Contract, store: &SqliteStore) -> Result<Endpoint> {
         available.insert(AUTH_USER.to_string());
         available.insert(AUTH_ROLE.to_string());
     }
+    let scripted = c.steps.iter().any(|s| s.script.is_some());
+    for step in &c.steps {
+        match (&step.script, step.sql.trim().is_empty()) {
+            (Some(_), false) => bail!("step {} has both sql and a script", step.name),
+            (None, true) => bail!("step {} has neither sql nor a script", step.name),
+            (Some(_), true) if step.run == Run::Called => {
+                bail!("step {} is a script, and only a statement can be called", step.name)
+            }
+            (Some(source), true) => crate::script::check(source)
+                .map_err(|e| anyhow!("the script of step {} isn't JavaScript: {e}", step.name))?,
+            (None, false) if step.run == Run::Called && !scripted => {
+                bail!("step {} is only run when called, and no script is there to call it", step.name)
+            }
+            (None, false) => {}
+        }
+    }
     let infos = store.check(&c.steps).map_err(|e| anyhow!("{e}"))?;
-    let mut steps: BTreeMap<&str, (Expect, &[String])> = BTreeMap::new();
+    // What the output may refer to: a step's name, and for a statement its columns.
+    let mut steps: BTreeMap<&str, (Expect, Option<&[String]>)> = BTreeMap::new();
+    let mut names = BTreeSet::new();
     for (step, info) in c.steps.iter().zip(&infos) {
         if !is_name(&step.name) {
             bail!("{:?} isn't a step name", step.name);
         }
+        if !names.insert(step.name.as_str()) {
+            bail!("two steps are called {}", step.name);
+        }
         for param in &info.params {
+            // A called statement gets its values from the script, whatever they are called;
+            // the caller is still the gateway's to say.
+            if step.run == Run::Called && !param.starts_with(AUTH_PREFIX) {
+                continue;
+            }
             if !available.contains(param) {
                 if param == AUTH_USER || param == AUTH_ROLE {
                     bail!("step {} binds :{param}, but the contract is public", step.name);
@@ -356,14 +382,20 @@ fn check(contract: Contract, store: &SqliteStore) -> Result<Endpoint> {
                 bail!("step {} has no column {column}", step.name);
             }
         }
+        if step.run == Run::Called {
+            continue;
+        }
+        if step.script.is_some() {
+            // Whatever the script returns: an object, as far as the output can tell.
+            steps.insert(&step.name, (Expect::One, None));
+            continue;
+        }
         if matches!(step.expect, Expect::One | Expect::Optional) {
             for column in &info.columns {
                 available.insert(format!("{}_{column}", step.name));
             }
         }
-        if steps.insert(&step.name, (step.expect, &info.columns)).is_some() {
-            bail!("two steps are called {}", step.name);
-        }
+        steps.insert(&step.name, (step.expect, Some(&info.columns)));
     }
     if c.route.method == "GET" && infos.iter().any(|i| !i.read_only) {
         bail!("a GET contract may only read");
@@ -390,20 +422,20 @@ fn check(contract: Contract, store: &SqliteStore) -> Result<Endpoint> {
 }
 
 /// Every `$step` and `$step.column` in the output names something a step gives.
-fn check_output(body: &Value, steps: &BTreeMap<&str, (Expect, &[String])>) -> Result<()> {
+fn check_output(body: &Value, steps: &BTreeMap<&str, (Expect, Option<&[String]>)>) -> Result<()> {
     match body {
         Value::String(s) => {
             let Some((step, column)) = reference(s) else {
                 return Ok(());
             };
             let Some((expect, columns)) = steps.get(step) else {
-                bail!("the output refers to ${step}, and no step has that name");
+                bail!("the output refers to ${step}, and no step that runs in its turn has that name");
             };
             if let Some(column) = column {
                 if !matches!(expect, Expect::One | Expect::Optional) {
                     bail!("${step}.{column} needs step {step} to give a single row");
                 }
-                if !columns.iter().any(|c| c == column) {
+                if columns.is_some_and(|columns| !columns.iter().any(|c| c == column)) {
                     bail!("the output refers to ${step}.{column}, and the step has no such column");
                 }
             }
@@ -496,7 +528,7 @@ output: { body: $rows }
                 LIST.replace("SELECT id, title FROM todos WHERE owner_id", "SELECT value FROM _tud_meta WHERE key"),
                 "not allowed",
             ),
-            (LIST.replace("$rows", "$other"), "no step has that name"),
+            (LIST.replace("$rows", "$other"), "runs in its turn has that name"),
             (LIST.replace("$rows", "$rows.id"), "single row"),
             (
                 LIST.replace("SELECT id, title FROM todos WHERE", "DELETE FROM todos WHERE"),

@@ -73,6 +73,9 @@ pub fn run(
         .execute(&contract.steps, &params, endpoint.read_only)
         .map_err(|e| match e {
             StoreError::NotFound { .. } => ApiError::not_found(),
+            StoreError::Refused { status, code, message } => {
+                ApiError::new(status, crate::error::code(&code), message)
+            }
             StoreError::Constraint(m) => ApiError::new(409, "conflict", m),
             StoreError::Busy => ApiError::new(503, "busy", "The database is busy. Try again."),
             other => {

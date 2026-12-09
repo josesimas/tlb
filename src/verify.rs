@@ -330,6 +330,7 @@ impl SavedTest {
         match store.dry_run(&endpoint.contract.steps, &params) {
             Ok(_)
             | Err(crate::store::StoreError::NotFound { .. })
+            | Err(crate::store::StoreError::Refused { .. })
             | Err(crate::store::StoreError::Constraint(_)) => {}
             Err(e) => return Err(format!("it fails when run: {e}")),
         }

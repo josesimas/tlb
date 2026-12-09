@@ -80,6 +80,17 @@ enum Cmd {
         #[arg(short = 'H', long = "header")]
         headers: Vec<String>,
     },
+    /// Write the contracts out as an ordinary Axum project that needs neither TLB nor TUD:
+    /// one handler per contract and the schema as a migration.
+    Eject {
+        /// The folder to write the project to. It must be empty or not exist.
+        out: PathBuf,
+        #[command(flatten)]
+        place: Place,
+        /// The name of the new crate (default: the folder's name).
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Run the saved test of every contract, keeping nothing: each still answers the request
     /// it was made for, and a caller who owns nothing still can't reach what others own.
     Test {
@@ -305,6 +316,28 @@ async fn main() -> Result<()> {
             if failed > 0 {
                 bail!("{failed} request(s) weren't answered");
             }
+            Ok(())
+        }
+        Cmd::Eject { out, place, name } => {
+            let (registry, store) = place.open()?;
+            let policy = place.policy()?;
+            let name = name
+                .or_else(|| out.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "backend".into())
+                .to_ascii_lowercase()
+                .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_', "-");
+            let schema = store.schema_sql().map_err(|e| anyhow!("{e}"))?;
+            let ejected = tlb::eject::eject(&out, &name, &registry, &policy, &schema)?;
+            eprintln!(
+                "tlb: wrote {} handler(s) and {} schema statement(s) to {}",
+                ejected.handlers,
+                schema.len(),
+                out.display()
+            );
+            for note in &ejected.notes {
+                eprintln!("tlb:   to finish by hand: {note}");
+            }
+            eprintln!("tlb: try it with `cargo run` in that folder (see its README.md)");
             Ok(())
         }
         Cmd::Test { place } => {
