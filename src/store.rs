@@ -76,6 +76,8 @@ pub struct StatementInfo {
     pub booleans: Vec<String>,
     /// Those that come straight from a table column of any type, not from a sum or a count.
     pub plain: Vec<String>,
+    /// The type each of those was declared with.
+    pub declared: BTreeMap<String, String>,
     /// Every table column it reads, as SQLite reports them: in what it selects, filters on or
     /// returns.
     pub reads: BTreeSet<(String, String)>,
@@ -284,6 +286,10 @@ impl SqliteStore {
                         .filter(|c| c.decl_type().is_some())
                         .map(|c| c.name().to_string())
                         .collect();
+                    let declared = stmt
+                        .columns()
+                        .filter_map(|c| Some((c.name().to_string(), c.decl_type()?.to_string())))
+                        .collect();
                     let booleans = stmt
                         .columns()
                         .filter(|c| {
@@ -298,6 +304,7 @@ impl SqliteStore {
                         columns: stmt.column_names().map(|c| c.to_string()).collect(),
                         booleans,
                         plain,
+                        declared,
                         reads: seen.reads,
                         writes: seen.writes,
                         updates: seen.updates,

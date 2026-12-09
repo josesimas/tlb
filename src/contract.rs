@@ -17,8 +17,12 @@ pub const AUTH_PREFIX: &str = "auth_";
 #[serde(deny_unknown_fields)]
 pub struct Contract {
     pub id: String,
+    /// Changes on purpose when the contract stops fitting the callers it had.
     #[serde(default = "one")]
     pub version: u32,
+    /// Counts the times the contract was extended without breaking them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub revision: u32,
     #[serde(default)]
     pub state: State,
     #[serde(rename = "match")]
@@ -32,7 +36,7 @@ pub struct Contract {
     pub output: Output,
     #[serde(default)]
     pub tables: Tables,
-    /// Where the contract came from. Kept as written; nothing here reads it yet.
+    /// Where the contract came from, and each time it was extended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<Value>,
 }
@@ -41,10 +45,17 @@ fn one() -> u32 {
     1
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 impl Contract {
     /// How the contract names itself in the `TLB-Contract` header.
     pub fn label(&self) -> String {
-        format!("{}@{}", self.id, self.version)
+        match self.revision {
+            0 => format!("{}@{}", self.id, self.version),
+            r => format!("{}@{}.{r}", self.id, self.version),
+        }
     }
 }
 

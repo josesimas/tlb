@@ -11,6 +11,7 @@ use tlb::policy::Policy;
 use tlb::registry::Registry;
 use tlb::server::{self, App};
 use tlb::store::SqliteStore;
+use tlb::usage::Usage;
 use tlb::verify::SavedTest;
 
 /// TLB, the living backend: serves the contracts in an application's folder from its TUD
@@ -50,6 +51,34 @@ enum Cmd {
         /// `Authorization: Bearer <token>`; `sub` is who they are and `role` their role.
         #[arg(long, env = "TLB_TOKEN_SECRET", hide_env_values = true)]
         token_secret: Option<String>,
+        /// Don't note each call in tlb/usage.jsonl.
+        #[arg(long)]
+        no_usage: bool,
+    },
+    /// Say which contracts are called, how often and how fast, from tlb/usage.jsonl.
+    Usage {
+        #[command(flatten)]
+        place: Place,
+    },
+    /// Write the contracts as an OpenAPI document: to tlb/openapi.yaml, or to a file given.
+    Openapi {
+        #[command(flatten)]
+        place: Place,
+        /// Where to write it; `-` prints it.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Send a file of sample requests (.http) to a running TLB, so that its endpoints are
+    /// compiled before anyone waits for them.
+    Warm {
+        /// Requests separated by `###`: a line like `POST /todos`, headers, a blank line, a body.
+        file: PathBuf,
+        /// Where the TLB to warm answers.
+        #[arg(long, default_value = "http://127.0.0.1:7884")]
+        url: String,
+        /// A header to send with every request, such as `TLB-Dev-User: 7`.
+        #[arg(short = 'H', long = "header")]
+        headers: Vec<String>,
     },
     /// Run the saved test of every contract, keeping nothing: each still answers the request
     /// it was made for, and a caller who owns nothing still can't reach what others own.
@@ -162,6 +191,122 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Usage { place } => {
+            let (registry, _) = place.open()?;
+            let file = place.tlb().join("usage.jsonl");
+            let all = tlb::usage::summarize(&file)
+                .with_context(|| format!("can't read {}", file.display()))?;
+            let now = tlb::auth::now();
+            println!(
+                "{:<28} {:>7} {:>8} {:>8} {:>9} {:>9}  last called",
+                "contract", "calls", "refused", "failed", "mean ms", "max ms"
+            );
+            for (name, s) in all.iter().filter(|(name, _)| !name.is_empty()) {
+                let ago = match now - s.last_at {
+                    d if d < 120 => format!("{d}s ago"),
+                    d if d < 7200 => format!("{}m ago", d / 60),
+                    d if d < 172_800 => format!("{}h ago", d / 3600),
+                    d => format!("{}d ago", d / 86_400),
+                };
+                let gone = if registry.has(name) { "" } else { "  (no such contract now)" };
+                let (mean, max) = match s.mean_ms {
+                    Some(mean) => (format!("{mean:.2}"), format!("{:.2}", s.max_ms)),
+                    None => ("-".into(), "-".into()),
+                };
+                println!(
+                    "{name:<28} {:>7} {:>8} {:>8} {mean:>9} {max:>9}  {ago}{gone}",
+                    s.calls, s.refusals, s.failures
+                );
+            }
+            let unused: Vec<&str> = registry
+                .endpoints()
+                .iter()
+                .map(|e| e.contract.id.as_str())
+                .filter(|id| !all.contains_key(*id))
+                .collect();
+            if !unused.is_empty() {
+                println!("never called: {}", unused.join(", "));
+            }
+            if let Some(s) = all.get("") {
+                println!("{} call(s) reached no contract", s.calls);
+            }
+            Ok(())
+        }
+        Cmd::Openapi { place, output } => {
+            let (registry, store) = place.open()?;
+            let text = serde_yaml_ng::to_string(&tlb::openapi::document(&registry, &store))?;
+            let file = output.unwrap_or_else(|| place.tlb().join("openapi.yaml"));
+            if file.as_os_str() == "-" {
+                print!("{text}");
+            } else {
+                std::fs::write(&file, text)
+                    .with_context(|| format!("can't write {}", file.display()))?;
+                eprintln!(
+                    "tlb: described {} contract(s) in {}",
+                    registry.endpoints().len(),
+                    file.display()
+                );
+            }
+            Ok(())
+        }
+        Cmd::Warm { file, url, headers } => {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("can't read {}", file.display()))?;
+            let samples = tlb::warm::parse(&text)
+                .map_err(|e| anyhow!("{}: {e}", file.display()))?;
+            let extra = headers
+                .iter()
+                .map(|h| {
+                    h.split_once(':')
+                        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+                        .ok_or_else(|| anyhow!("{h:?} isn't a header like `Name: value`"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let (mut compiled, mut failed) = (0, 0);
+            // Sending waits on the network, and for a compilation on a model.
+            tokio::task::spawn_blocking({
+                let (url, samples) = (url.clone(), samples.clone());
+                move || {
+                    let mut counts = (0, 0);
+                    tlb::warm::send(&url, &samples, &extra, |sample, outcome| {
+                        let what = format!("{} {}", sample.method, sample.target);
+                        match outcome {
+                            Ok(o) => {
+                                if o.compiled {
+                                    counts.0 += 1;
+                                }
+                                if o.status >= 400 {
+                                    counts.1 += 1;
+                                }
+                                eprintln!(
+                                    "tlb:   {} {what:<36} {:<24} {:>7.0} ms{}{}",
+                                    o.status,
+                                    o.contract.as_deref().unwrap_or("-"),
+                                    o.took.as_secs_f64() * 1000.0,
+                                    if o.compiled { "  compiled" } else { "" },
+                                    o.message.as_ref().map(|m| format!("  {m}")).unwrap_or_default()
+                                );
+                            }
+                            Err(e) => {
+                                counts.1 += 1;
+                                eprintln!("tlb:   --- {what}: {e}");
+                            }
+                        }
+                    });
+                    counts
+                }
+            })
+            .await
+            .map(|counts| (compiled, failed) = counts)?;
+            eprintln!(
+                "tlb: sent {} request(s) to {url}: {compiled} compiled, {failed} not answered",
+                samples.len()
+            );
+            if failed > 0 {
+                bail!("{failed} request(s) weren't answered");
+            }
+            Ok(())
+        }
         Cmd::Test { place } => {
             let (registry, store) = place.open()?;
             let policy = place.policy()?;
@@ -176,11 +321,15 @@ async fn main() -> Result<()> {
             for file in &files {
                 let test: SavedTest = serde_yaml_ng::from_str(&std::fs::read_to_string(file)?)
                     .with_context(|| format!("{} isn't a test", file.display()))?;
+                let name = file
+                    .file_name()
+                    .map(|n| n.to_string_lossy().trim_end_matches(".test.yaml").to_string())
+                    .unwrap_or_default();
                 match test.run(&registry, &store, &policy) {
-                    Ok(()) => eprintln!("tlb:   ok    {}", test.contract),
+                    Ok(()) => eprintln!("tlb:   ok    {name}"),
                     Err(why) => {
                         failed += 1;
-                        eprintln!("tlb:   FAIL  {}: {why}", test.contract);
+                        eprintln!("tlb:   FAIL  {name}: {why}");
                     }
                 }
             }
@@ -222,6 +371,7 @@ async fn main() -> Result<()> {
             tud,
             tud_token,
             token_secret,
+            no_usage,
         } => {
             let policy = place.policy()?;
             let tokens = token_secret
@@ -269,6 +419,13 @@ async fn main() -> Result<()> {
             let mut app = App::new(registry, store, dev_auth, explore);
             app.policy = policy;
             app.tokens = tokens;
+            if !no_usage {
+                let file = place.tlb().join("usage.jsonl");
+                match Usage::open(&file) {
+                    Ok(usage) => app.usage = Some(usage),
+                    Err(e) => eprintln!("tlb: calls aren't noted: can't write {}: {e}", file.display()),
+                }
+            }
             let app = Arc::new(app);
             axum::serve(listener, server::router(app))
                 .with_graceful_shutdown(async {

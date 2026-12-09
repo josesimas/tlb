@@ -12,11 +12,12 @@ use serde_json::Value;
 
 use crate::auth::{Caller, Tokens};
 use crate::error::ApiError;
-use crate::executor::{self, Reply, Request};
+use crate::executor::{self, Drift, Reply, Request};
 use crate::explore::{Explore, Hints};
 use crate::policy::Policy;
 use crate::registry::Registry;
 use crate::store::SqliteStore;
+use crate::usage::{Call, Usage};
 
 /// Names the caller when `dev_auth` is on. A stand-in until sessions exist; never for a
 /// machine anyone else can reach.
@@ -46,6 +47,8 @@ pub struct App {
     pub tokens: Option<Tokens>,
     /// Trust the `TLB-Dev-User` header as the caller's identity.
     pub dev_auth: bool,
+    /// Where each call is noted. None: nowhere.
+    pub usage: Option<Usage>,
     /// Compiles a contract on a miss. None: frozen, and a miss is a 404.
     pub explore: Option<Explore>,
     /// Served writes hold this shared; a compilation holds it alone.
@@ -59,6 +62,7 @@ impl App {
             store,
             policy: Policy::default(),
             tokens: None,
+            usage: None,
             dev_auth,
             explore,
             gate: RwLock::new(()),
@@ -72,12 +76,45 @@ impl App {
     /// Answers a request from its contract, compiling one first if there is none and this is
     /// explore mode. The flag says whether this call made the contract.
     pub fn serve(&self, request: &Request, hints: &Hints) -> Result<(Reply, bool), ApiError> {
+        let started = Instant::now();
+        crate::explore::asked();
+        let result = self.answer(request, hints);
+        let asked = crate::explore::asked();
+        if let Some(usage) = &self.usage {
+            let took = started.elapsed();
+            // Whatever the outcome, the contract is the one that answers this route now.
+            let registry = self.registry();
+            let contract = registry.find(&request.method, &request.path).map(|(e, _)| &e.contract);
+            usage.record(&Call {
+                at: crate::auth::now(),
+                contract: contract.map(|c| c.id.clone()),
+                label: contract.map(|c| c.label()),
+                method: request.method.clone(),
+                route: contract.map_or(request.path.clone(), |c| c.route.path.clone()),
+                status: match &result {
+                    Ok((reply, _)) => reply.status,
+                    Err(e) => e.status,
+                },
+                ms: crate::usage::ms(took),
+                compiled: asked,
+            });
+        }
+        result
+    }
+
+    fn answer(&self, request: &Request, hints: &Hints) -> Result<(Reply, bool), ApiError> {
         // A denied path is denied whether or not something would answer it.
         if self.policy.route_denied(&request.path) {
             return Err(ApiError::forbidden("The policy doesn't allow this."));
         }
-        if let Some(reply) = self.serve_known(request) {
-            return reply.map(|r| (r, false));
+        match self.serve_known(request) {
+            // The input doesn't fit. While exploring, a field the contract has never heard
+            // of is a reason to extend it.
+            Some(Err(e)) if e.code == "invalid_input" && self.explore.is_some() => {
+                return self.drifted(request, hints, e);
+            }
+            Some(reply) => return reply.map(|r| (r, false)),
+            None => {}
         }
         let Some(explore) = &self.explore else {
             return Err(ApiError::unknown_route(&request.method, &request.path));
@@ -89,6 +126,60 @@ impl App {
             Some(reply) => reply.map(|r| (r, true)),
             None => Err(ApiError::internal("The new endpoint doesn't answer its own route.")),
         }
+    }
+
+    /// Decides what a request that doesn't fit its contract is: a bad value, a contradiction
+    /// of the contract, or the contract's next field. docs/DESIGN.md, section 5.3.
+    fn drifted(
+        &self,
+        request: &Request,
+        hints: &Hints,
+        invalid: ApiError,
+    ) -> Result<(Reply, bool), ApiError> {
+        let Some(explore) = &self.explore else {
+            return Err(invalid);
+        };
+        let (drift, label) = {
+            let registry = self.registry();
+            let Some((endpoint, _)) = registry.find(&request.method, &request.path) else {
+                return Err(invalid);
+            };
+            (Drift::of(endpoint, request), endpoint.contract.label())
+        };
+        if let Some((name, takes, sent)) = drift.retyped.first() {
+            return Err(ApiError {
+                details: invalid.details,
+                ..ApiError::new(
+                    409,
+                    "contract_conflict",
+                    format!(
+                        "{label} takes {name} as {takes}, and this sends it as {sent}. Callers \
+                         rely on that, so it isn't changed for a request. To change it on \
+                         purpose, edit the contract and give it a new version."
+                    ),
+                )
+            });
+        }
+        if drift.unknown.is_empty() {
+            return Err(invalid);
+        }
+        // Only a request that is fine apart from its new fields extends anything: a missing
+        // required field or a bad value is still just that.
+        if let Some(Err(e)) = self.check_known(&executor::without_unknown(request, &drift)) {
+            return Err(if e.code == "invalid_input" { invalid } else { e });
+        }
+        explore.extend(self, request, hints)?;
+        match self.serve_known(request) {
+            Some(reply) => reply.map(|r| (r, true)),
+            None => Err(ApiError::internal("The extended endpoint doesn't answer its own route.")),
+        }
+    }
+
+    /// Whether the request's input fits its contract, without running anything.
+    fn check_known(&self, request: &Request) -> Option<Result<(), ApiError>> {
+        let registry = self.registry();
+        let (endpoint, path_values) = registry.find(&request.method, &request.path)?;
+        Some(executor::params(endpoint, request, path_values).map(|_| ()))
     }
 
     /// None if no contract answers the request.

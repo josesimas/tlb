@@ -84,6 +84,31 @@ A path a letter or two away from a known one (`/todoss`) is answered 404 with `d
 and nothing is compiled; `TLB-Create: true` says the name is meant. A refusal is remembered for
 a minute, and one caller may start 30 compilations a minute.
 
+### When the frontend changes
+
+While exploring, a request that sends a field its contract has never heard of extends the
+contract: `POST /todos` with a new `due`, or `GET /todos?done=false`. The contract keeps its id
+and version and gains a revision (`todos.create@1.1`). An extension is refused unless everything
+the contract's callers rely on is still there: every input it took, with the same type and
+nothing newly required; every field it answered with; and every request it was made for, which
+are run again. Other contracts on a table that grew are checked the same way.
+
+A known field sent as another type (`done: "archived"` where it is true or false) is a 409
+`contract_conflict`: that is changed by a person, by editing the contract and its `version`. A
+missing required field or a bad value stays a 422. Frozen, nothing is ever extended.
+
+### Around the contracts
+
+- `tlb/openapi.yaml` describes the contracts and is rewritten whenever one changes; `tlb openapi`
+  writes it on demand. Frontend types can be generated from it.
+- `tlb warm requests.http` sends a file of sample requests to a running TLB, so endpoints are
+  compiled before anyone waits for them. The file doubles as a record of what the frontend calls.
+- `tlb/usage.jsonl` gets a line per call (route, status and time; never what was sent), and
+  `tlb usage` says which contracts are called, how fast, and which never are. `--no-usage` turns
+  it off. Don't commit it.
+- [sdk/tlb.ts](sdk/tlb.ts) is a small fetch client that sends the hints and the token and turns
+  error answers into a `TlbError` with its code.
+
 ### Hints
 
 Two optional headers help the first call: `TLB-Intent` (a sentence on what the call should do)
@@ -95,7 +120,10 @@ server side go in `tlb/app.md`.
 - **Signing in.** TLB checks tokens; it doesn't issue them, and has no users table of its own.
 - **Ownership through another table.** A row is someone's only by a column of its own table. An
   order line that belongs to a caller through its order isn't understood yet.
-- **Changing a contract.** A field the first call didn't send is refused afterwards; contracts
-  are not extended or versioned yet.
-
-The last is phase 3 of the build order in the design.
+- **Two versions side by side.** A contract that has to break its callers is edited by hand;
+  the old and the new version aren't served together.
+- **Answers that grow by a hint.** A `TLB-Returns` that asks for more than a contract answers
+  with doesn't extend it: hints are only read when something is compiled.
+- **Types from types.** The SDK takes the expected response as a JSON Schema; it doesn't derive
+  one from a TypeScript type.
+- **Logic beyond SQL, and `tlb eject`.** Phase 4 of the build order in the design.

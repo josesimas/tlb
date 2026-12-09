@@ -245,6 +245,24 @@ impl Registry {
         Ok(())
     }
 
+    /// Puts a newer form of a contract in the place of the one with its id.
+    pub fn replace(&mut self, endpoint: Endpoint) -> Result<()> {
+        let Some(old) = self
+            .endpoints
+            .iter_mut()
+            .find(|e| e.contract.id == endpoint.contract.id)
+        else {
+            bail!("there is no contract called {}", endpoint.contract.id);
+        };
+        if old.contract.route.method != endpoint.contract.route.method
+            || !old.template.same_shape(&endpoint.template)
+        {
+            bail!("{} can't move to another route", endpoint.contract.id);
+        }
+        *old = endpoint;
+        Ok(())
+    }
+
     /// Whether a contract has this id.
     pub fn has(&self, id: &str) -> bool {
         self.endpoints.iter().any(|e| e.contract.id == id)

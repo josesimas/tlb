@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use crate::compiler::{CompileError, Compiler, Plan, Prepared};
 use crate::contract::{AUTH_PREFIX, AUTH_ROLE, AUTH_USER, Auth, ColumnType, Contract, Route, State};
 use crate::error::ApiError;
-use crate::executor::Request;
+use crate::executor::{Drift, Request};
 use crate::policy::{Kind, Rule};
 use crate::registry::{Endpoint, is_name};
 use crate::server::App;
@@ -21,6 +21,17 @@ use crate::verify::{self, SavedTest, Subject};
 
 /// What TLB asks of every plan, sent ahead of the application's own rules.
 const STANDING_RULES: &str = "Declare a column that holds true or false as BOOLEAN, not INTEGER (SQLite stores 1 and 0 either way). The backend answers a BOOLEAN column as true or false.";
+
+thread_local! {
+    /// Whether the call this thread is serving asked the compiler for anything, which makes
+    /// its time the model's and not the endpoint's.
+    static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the compiler was asked on this thread since the last time this was called.
+pub fn asked() -> bool {
+    ASKED.with(|asked| asked.replace(false))
+}
 
 /// What a client may say about a call beyond the call itself.
 #[derive(Debug, Clone, Default)]
@@ -71,8 +82,33 @@ impl Explore {
     /// request itself is then served like any other.
     pub fn compile(&self, app: &App, request: &Request, hints: &Hints) -> Result<(), ApiError> {
         let shape = Shape::of(request)?;
+        self.make(app, request, hints, shape, None)
+    }
+
+    /// Extends the contract that answers `request` to take the fields it doesn't know yet,
+    /// keeping everything its callers rely on.
+    pub fn extend(&self, app: &App, request: &Request, hints: &Hints) -> Result<(), ApiError> {
+        let (shape, previous) = {
+            let registry = read(&app.registry);
+            let (endpoint, path_values) = registry
+                .find(&request.method, &request.path)
+                .ok_or_else(|| ApiError::unknown_route(&request.method, &request.path))?;
+            (Shape::within(request, endpoint, path_values)?, endpoint.contract.clone())
+        };
+        self.make(app, request, hints, shape, Some(previous))
+    }
+
+    fn make(
+        &self,
+        app: &App,
+        request: &Request,
+        hints: &Hints,
+        shape: Shape,
+        previous: Option<Contract>,
+    ) -> Result<(), ApiError> {
         // Everything up to the lock is decided without the compiler, and so without a model.
-        if !hints.create
+        if previous.is_none()
+            && !hints.create
             && let Some(path) = self.probably_meant(app, request, &shape)
         {
             return Err(ApiError {
@@ -100,16 +136,30 @@ impl Explore {
         }
 
         let _one_at_a_time = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        // Someone else may have compiled this route while we waited.
-        if read(&app.registry).find(&request.method, &request.path).is_some() {
-            return Ok(());
-        }
+        // Someone else may have compiled this route, or extended it, while we waited.
+        let previous = match previous {
+            None if read(&app.registry).find(&request.method, &request.path).is_some() => {
+                return Ok(());
+            }
+            None => None,
+            Some(_) => {
+                let registry = read(&app.registry);
+                let Some((endpoint, _)) = registry.find(&request.method, &request.path) else {
+                    return Err(ApiError::unknown_route(&request.method, &request.path));
+                };
+                if Drift::of(endpoint, request).unknown.is_empty() {
+                    return Ok(());
+                }
+                Some(endpoint.contract.clone())
+            }
+        };
         self.count(request)?;
         // Served writes wait: the compiler holds the database's write lock while it works, and
         // undoing a failed compilation must not discard a row written meanwhile.
         let _no_writes = app.gate.write().unwrap_or_else(|e| e.into_inner());
 
-        let brief = self.brief(app, request, hints, &shape, &rule);
+        let brief = self.brief(app, request, hints, &shape, &rule, previous.as_ref());
+        ASKED.with(|asked| asked.set(true));
         let plan = match self.compiler.prepare(&brief).map_err(unavailable)? {
             Prepared::Plan(plan) => plan,
             Prepared::Refuse(r) => {
@@ -130,7 +180,7 @@ impl Explore {
         };
         let op_id = plan.op_id;
         let changed_schema = !plan.ddl.is_empty();
-        let registered = self.register(app, request, hints, &shape, &rule, plan);
+        let registered = self.register(app, request, hints, &shape, &rule, plan, previous);
         if let Err(reason) = &registered {
             eprintln!(
                 "tlb: the plan for {} {} didn't hold up: {reason}",
@@ -207,11 +257,20 @@ impl Explore {
         Ok(())
     }
 
-    fn brief(&self, app: &App, request: &Request, hints: &Hints, shape: &Shape, rule: &Rule) -> Value {
+    fn brief(
+        &self,
+        app: &App,
+        request: &Request,
+        hints: &Hints,
+        shape: &Shape,
+        rule: &Rule,
+        previous: Option<&Contract>,
+    ) -> Value {
         let related: Vec<Value> = read(&app.registry)
             .endpoints()
             .iter()
             .filter(|e| e.template.entity().as_deref() == Some(shape.entity.as_str()))
+            .filter(|e| previous.is_none_or(|p| p.id != e.contract.id))
             .map(|e| {
                 let c = &e.contract;
                 json!({ "route": c.route, "steps": c.steps, "input": c.input, "output": c.output })
@@ -238,6 +297,10 @@ impl Explore {
             "policy": policy,
             "related": related,
         });
+        if let Some(c) = previous {
+            brief["extend"] =
+                json!({ "route": c.route, "steps": c.steps, "input": c.input, "output": c.output });
+        }
         let own = std::fs::read_to_string(&self.rules).unwrap_or_default();
         // Told up front, so a plan isn't written only to be refused for it.
         let private: Vec<String> = app
@@ -258,6 +321,7 @@ impl Explore {
     }
 
     /// Makes a contract of the plan, puts it through the gates and adds it.
+    #[allow(clippy::too_many_arguments)]
     fn register(
         &self,
         app: &App,
@@ -266,7 +330,9 @@ impl Explore {
         shape: &Shape,
         rule: &Rule,
         plan: Plan,
+        previous: Option<Contract>,
     ) -> Result<(), String> {
+        let plan_ddl_empty = plan.ddl.is_empty();
         let mut steps = plan.steps;
         // SQLite has no booleans. A column named like a boolean of the input or of the expected
         // response is answered as one.
@@ -322,17 +388,40 @@ impl Explore {
                 .schema_hash(&tables.all())
                 .map_err(|e| e.to_string())?,
         );
-        let id = {
-            let registry = read(&app.registry);
-            let base = shape.contract_id(&request.method);
-            (1..)
-                .map(|n| if n == 1 { base.clone() } else { format!("{base}_{n}") })
-                .find(|id| !registry.has(id))
-                .unwrap_or(base)
+        let id = match &previous {
+            Some(p) => p.id.clone(),
+            None => {
+                let registry = read(&app.registry);
+                let base = shape.contract_id(&request.method);
+                (1..)
+                    .map(|n| if n == 1 { base.clone() } else { format!("{base}_{n}") })
+                    .find(|id| !registry.has(id))
+                    .unwrap_or(base)
+            }
+        };
+        let made = json!({
+            "compiled_at": now(),
+            "tud_op": plan.op_id,
+            "ddl": plan.ddl,
+            "hints": { "intent": hints.intent, "returns": hints.returns },
+            "sample": { "path": shape.path, "query": shape.query, "body": request.body },
+        });
+        // An extension keeps where the contract came from and adds itself to the story.
+        let provenance = match previous.as_ref().and_then(|p| p.provenance.clone()) {
+            Some(mut story) if story.is_object() => {
+                match story["extensions"].as_array_mut() {
+                    Some(list) => list.push(made),
+                    None => story["extensions"] = json!([made]),
+                }
+                story
+            }
+            _ if previous.is_some() => json!({ "extensions": [made] }),
+            _ => made,
         };
         let contract = Contract {
             id,
-            version: 1,
+            version: previous.as_ref().map_or(1, |p| p.version),
+            revision: previous.as_ref().map_or(0, |p| p.revision + 1),
             state: State::Active,
             route: Route {
                 method: request.method.clone(),
@@ -343,46 +432,101 @@ impl Explore {
             steps,
             output: plan.output,
             tables,
-            provenance: Some(json!({
-                "compiled_at": now(),
-                "tud_op": plan.op_id,
-                "ddl": plan.ddl,
-                "hints": { "intent": hints.intent, "returns": hints.returns },
-                "sample": { "path": shape.path, "query": shape.query, "body": request.body },
-            })),
+            provenance: Some(provenance),
         };
+        let changed_schema = !plan_ddl_empty;
         let endpoint = Endpoint::new(contract, &app.store).map_err(|e| format!("{e:#}"))?;
-        // The last gate runs the plan: someone who owns nothing sends the same request.
+        // The next gate runs the plan: someone who owns nothing sends the same request.
         verify::isolated(&app.store, &app.policy, &endpoint, request)?;
 
+        // Gate 6: what the contract's callers rely on is still there, and so is what the
+        // callers of every other contract on the changed tables rely on.
+        if let Some(old) = &previous {
+            let old = Endpoint::new(old.clone(), &app.store).map_err(|e| {
+                format!("the contract as it was no longer fits the database: {e:#}")
+            })?;
+            let tests = verify::tests_of(&self.tests, &old.contract.id);
+            verify::compatible(&old, &endpoint, &tests, &app.store, &app.policy)?;
+        }
+        let neighbours = if changed_schema {
+            self.neighbours(app, &endpoint.contract.id)?
+        } else {
+            Vec::new()
+        };
+
         let id = endpoint.contract.id.clone();
-        let file = self.contracts.join(format!("{id}.yaml"));
-        let text = serde_yaml_ng::to_string(&endpoint.contract).map_err(|e| e.to_string())?;
         let label = endpoint.contract.label();
-        app.registry
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(endpoint)
+        let revision = endpoint.contract.revision;
+        let mut written = self.write(&endpoint.contract);
+        {
+            let mut registry = app.registry.write().unwrap_or_else(|e| e.into_inner());
+            match previous {
+                Some(_) => registry.replace(endpoint),
+                None => registry.insert(endpoint),
+            }
             .map_err(|e| format!("{e:#}"))?;
-        // The contract serves from memory either way; the files are what survive a restart.
+            for neighbour in neighbours {
+                written = written.and(self.write(&neighbour.contract));
+                registry.replace(neighbour).map_err(|e| format!("{e:#}"))?;
+            }
+            // The contract serves from memory either way; the files are what survive a restart.
+            let description = crate::openapi::document(&registry, &app.store);
+            written = written.and(
+                serde_yaml_ng::to_string(&description)
+                    .map_err(std::io::Error::other)
+                    .and_then(|text| std::fs::write(self.contracts.with_file_name("openapi.yaml"), text)),
+            );
+        }
         let test = SavedTest::of(&id, request);
-        let written = std::fs::create_dir_all(&self.contracts)
-            .and_then(|_| std::fs::write(&file, text))
+        let name = match revision {
+            0 => format!("{id}.test.yaml"),
+            r => format!("{id}.r{r}.test.yaml"),
+        };
+        let written = written
             .and_then(|_| std::fs::create_dir_all(&self.tests))
             .and_then(|_| {
                 let text = serde_yaml_ng::to_string(&test).map_err(std::io::Error::other)?;
-                std::fs::write(self.tests.join(format!("{id}.test.yaml")), text)
+                std::fs::write(self.tests.join(name), text)
             });
+        let verb = if revision == 0 { "compiled" } else { "extended" };
         match written {
-            Ok(()) => eprintln!(
-                "tlb: compiled {} {} as {label} ({})",
-                request.method,
-                shape.template,
-                file.display()
-            ),
-            Err(e) => eprintln!("tlb: compiled {label} but couldn't write its files: {e}"),
+            Ok(()) => eprintln!("tlb: {verb} {} {} as {label}", request.method, shape.template),
+            Err(e) => eprintln!("tlb: {verb} {label} but couldn't write its files: {e}"),
         }
         Ok(())
+    }
+
+    fn write(&self, contract: &Contract) -> std::io::Result<()> {
+        let text = serde_yaml_ng::to_string(contract).map_err(std::io::Error::other)?;
+        std::fs::create_dir_all(&self.contracts)?;
+        std::fs::write(self.contracts.join(format!("{}.yaml", contract.id)), text)
+    }
+
+    /// The other contracts whose tables just changed, checked again and ready to take the
+    /// place of themselves: each still prepares, and still passes the tests it was made with.
+    /// One that doesn't is a caller the change would break.
+    fn neighbours(&self, app: &App, changed: &str) -> Result<Vec<Endpoint>, String> {
+        let registry = read(&app.registry);
+        let mut fresh = Vec::new();
+        for endpoint in registry.endpoints() {
+            let c = &endpoint.contract;
+            let Some(hash) = &c.tables.schema_hash else {
+                continue;
+            };
+            let now = app.store.schema_hash(&c.tables.all()).map_err(|e| e.to_string())?;
+            if c.id == changed || now == *hash {
+                continue;
+            }
+            let breaks = |why: String| format!("the change would break {}: {why}", c.label());
+            let mut contract = c.clone();
+            contract.tables.schema_hash = Some(now);
+            let again = Endpoint::new(contract, &app.store).map_err(|e| breaks(format!("{e:#}")))?;
+            for test in verify::tests_of(&self.tests, &c.id) {
+                test.run_on(&again, &app.store, &app.policy).map_err(breaks)?;
+            }
+            fresh.push(again);
+        }
+        Ok(fresh)
     }
 }
 
@@ -501,6 +645,38 @@ impl Shape {
             path,
             query,
         })
+    }
+
+    /// The shape of a request to a contract that exists: the contract's own path and names,
+    /// and whatever the request sends beyond them.
+    fn within(
+        request: &Request,
+        endpoint: &Endpoint,
+        path_values: BTreeMap<String, String>,
+    ) -> Result<Shape, ApiError> {
+        let mut shape = Shape::of(request)?;
+        shape.template = endpoint.contract.route.path.clone();
+        shape.entity = endpoint.template.entity().unwrap_or(shape.entity);
+        shape.path = path_values
+            .into_iter()
+            .map(|(name, text)| (name, crate::auth::Caller::id(&text)))
+            .collect();
+        let mut params: Vec<String> = endpoint
+            .template
+            .params()
+            .map(String::from)
+            .chain(endpoint.query.properties.keys().cloned())
+            .chain(endpoint.body.properties.keys().cloned())
+            .collect();
+        let sent: Vec<&String> = shape.query.keys().collect();
+        let body = request.body.as_ref().and_then(Value::as_object);
+        for name in sent.into_iter().chain(body.into_iter().flat_map(|b| b.keys())) {
+            if !params.contains(name) {
+                params.push(name.clone());
+            }
+        }
+        shape.params = params;
+        Ok(shape)
     }
 
     /// `todos.create`, `todos.get`, `orders.refund`.

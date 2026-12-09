@@ -687,3 +687,189 @@ async fn the_gateway_takes_signed_tokens() {
     assert_eq!(call(Some(format!("Bearer {admin}")), None).await, StatusCode::CREATED);
     assert_eq!(call(Some(format!("Bearer {user}")), None).await, StatusCode::FORBIDDEN);
 }
+
+/// `POST /todos` grown to take a due date.
+fn create_with_due() -> Value {
+    json!({
+        "outcome": "plan",
+        "steps": [{ "name": "row", "expect": "one",
+            "sql": "INSERT INTO todos (title, done, due, owner_id) VALUES (:title, coalesce(:done, 0), :due, :auth_user) RETURNING id, title, done, due" }],
+        "input": { "body": { "type": "object", "required": ["title"], "additionalProperties": false,
+            "properties": { "title": { "type": "string" }, "done": { "type": "boolean" },
+                            "due": { "type": ["string", "null"] } } } },
+        "output": { "status": 201, "body": "$row" },
+        "tables": { "reads": [], "writes": ["todos"] },
+        "op_id": 30,
+        "ddl": ["ALTER TABLE todos ADD COLUMN due TEXT"]
+    })
+}
+
+fn list_by_done() -> Value {
+    json!({
+        "outcome": "plan",
+        "steps": [{ "name": "rows", "expect": "many",
+            "sql": "SELECT id, title, done FROM todos WHERE owner_id = :auth_user AND (:done IS NULL OR done = :done) ORDER BY id" }],
+        "input": { "query": { "type": "object", "additionalProperties": false,
+            "properties": { "done": { "type": "boolean" } } } },
+        "output": { "status": 200, "body": "$rows" },
+        "tables": { "reads": ["todos"], "writes": [] },
+        "op_id": 31,
+        "ddl": []
+    })
+}
+
+#[test]
+fn a_new_field_extends_the_contract_and_keeps_its_callers() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = world(dir.path(), vec![create_plan(), list_plan(), create_with_due(), list_by_done()], None);
+    let serve = |r: Request| w.app.serve(&r, &Hints::default()).unwrap();
+    let old = request("POST", "/todos", Some(7), Some(json!({"title": "buy milk"})));
+    serve(old.clone());
+    serve(request("GET", "/todos", Some(7), None));
+
+    let with_due = request("POST", "/todos", Some(7), Some(json!({"title": "post cards", "due": "2026-12-24"})));
+    let (reply, compiled) = serve(with_due.clone());
+    assert!(compiled);
+    assert_eq!(reply.contract, "todos.create@1.1");
+    assert_eq!(reply.body, json!({"id": 2, "title": "post cards", "done": false, "due": "2026-12-24"}));
+    // The compiler was shown the contract as it was, and every name it may bind.
+    let brief = w.seen.briefs.lock().unwrap()[2].clone();
+    assert!(brief["extend"]["steps"][0]["sql"].as_str().unwrap().starts_with("INSERT INTO todos (title, done, owner_id)"));
+    assert_eq!(brief["params"], json!(["done", "title", "due", "auth_user", "auth_role"]));
+    assert_eq!(brief["related"].as_array().unwrap().len(), 1);
+
+    // Both callers are served by the one contract from now on.
+    let (reply, compiled) = serve(old);
+    assert!(!compiled);
+    assert_eq!(reply.body["due"], Value::Null);
+    assert!(!serve(with_due).1);
+
+    // A filter is an extension too, and leaving it out still lists everything.
+    let done = Request { query: vec![("done".into(), "true".into())], ..request("GET", "/todos", Some(7), None) };
+    let (reply, compiled) = serve(done);
+    assert!(compiled);
+    assert_eq!(reply.contract, "todos.list@1.1");
+    assert_eq!(reply.body, json!([]));
+    assert_eq!(serve(request("GET", "/todos", Some(7), None)).0.body.as_array().unwrap().len(), 4);
+
+    // On disk: the revision, the story, a test for each request, and a description.
+    let text = std::fs::read_to_string(w.contracts.join("todos.create.yaml")).unwrap();
+    assert!(text.contains("revision: 1") && text.contains("tud_op: 14") && text.contains("tud_op: 30"), "{text}");
+    for test in ["todos.create.test.yaml", "todos.create.r1.test.yaml", "todos.list.r1.test.yaml"] {
+        assert!(dir.path().join("tlb/tests").join(test).exists(), "{test}");
+    }
+    let api = std::fs::read_to_string(dir.path().join("tlb/openapi.yaml")).unwrap();
+    assert!(api.contains("/todos:") && api.contains("todos.list@1.1"), "{api}");
+    // The table grew under the list contract too; it was checked again and says so.
+    let store = SqliteStore::open(&w.db).unwrap();
+    let registry = Registry::load(&w.contracts, &store).unwrap();
+    assert!(registry.endpoints().iter().all(|e| e.schema_current == Some(true)));
+    for test in tlb::verify::tests_of(&dir.path().join("tlb/tests"), "todos.create") {
+        assert_eq!(test.run(&registry, &store, &Policy::default()), Ok(()));
+    }
+}
+
+#[test]
+fn an_extension_that_would_break_a_caller_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut forgets = create_plan();
+    forgets["input"]["body"]["properties"] = json!({"title": {"type": "string"}, "note": {"type": "string"}});
+    forgets["steps"][0]["sql"] =
+        "INSERT INTO todos (title, owner_id) VALUES (:title || coalesce(:note, ''), :auth_user) RETURNING id, title, done".into();
+    let mut demands = create_plan();
+    demands["input"]["body"]["properties"]["note"] = json!({"type": "string"});
+    demands["input"]["body"]["required"] = json!(["title", "note"]);
+    let mut retypes = create_plan();
+    retypes["input"]["body"]["properties"]["note"] = json!({"type": "string"});
+    retypes["input"]["body"]["properties"]["done"] = json!({"type": "integer"});
+    let mut answers_less = create_plan();
+    answers_less["input"]["body"]["properties"]["note"] = json!({"type": "string"});
+    answers_less["steps"][0]["sql"] =
+        "INSERT INTO todos (title, done, owner_id) VALUES (:title || coalesce(:note, ''), coalesce(:done, 0), :auth_user) RETURNING id, done".into();
+    let mut plans = vec![create_plan()];
+    for mut plan in [forgets, demands, retypes, answers_less] {
+        plan["ddl"] = json!([]);
+        plans.push(plan);
+    }
+    let w = world(dir.path(), plans, None);
+    let old = request("POST", "/todos", Some(7), Some(json!({"title": "buy milk"})));
+    w.app.serve(&old, &Hints::default()).unwrap();
+
+    let noted = request("POST", "/todos", Some(7), Some(json!({"title": "x", "note": "y"})));
+    for why in ["no longer takes done", "note in the body became required", "done in the body changed type", "lost the field title"] {
+        let e = error(&w, &noted);
+        assert_eq!((e.status, e.code), (422, "compile_failed"));
+        assert!(e.message.contains(why), "{why}: {}", e.message);
+    }
+    // The contract is as it was.
+    let (reply, compiled) = w.app.serve(&old, &Hints::default()).unwrap();
+    assert!(!compiled);
+    assert_eq!(reply.contract, "todos.create@1");
+    assert!(w.seen.undone.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_contradiction_is_a_conflict_and_a_bad_value_stays_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = world(dir.path(), vec![create_plan()], None);
+    w.app
+        .serve(&request("POST", "/todos", Some(7), Some(json!({"title": "buy milk"}))), &Hints::default())
+        .unwrap();
+    let post = |body: Value| error(&w, &request("POST", "/todos", Some(7), Some(body)));
+
+    let e = post(json!({"title": "x", "done": "archived"}));
+    assert_eq!((e.status, e.code), (409, "contract_conflict"));
+    assert!(e.message.contains("todos.create@1 takes done as boolean, and this sends it as string"), "{}", e.message);
+    // A new field doesn't excuse what is wrong with the rest.
+    let e = post(json!({"note": "y"}));
+    assert_eq!((e.status, e.code), (422, "invalid_input"));
+    let e = post(json!({"title": null, "note": "y"}));
+    assert_eq!((e.status, e.code), (422, "invalid_input"));
+    // Nobody signed in extends nothing.
+    let e = error(&w, &request("POST", "/todos", None, Some(json!({"title": "x", "note": "y"}))));
+    assert_eq!(e.status, 401);
+    assert_eq!(w.seen.briefs.lock().unwrap().len(), 1);
+
+    // Frozen, a field the contract doesn't know is simply refused.
+    let store = SqliteStore::open(&w.db).unwrap();
+    let registry = Registry::load(&w.contracts, &store).unwrap();
+    let frozen = App::new(registry, store, true, None);
+    let e = frozen
+        .serve(&request("POST", "/todos", Some(7), Some(json!({"title": "x", "note": "y"}))), &Hints::default())
+        .unwrap_err();
+    assert_eq!((e.status, e.code), (422, "invalid_input"));
+}
+
+#[test]
+fn calls_are_noted_and_the_contracts_described() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = world(dir.path(), vec![create_plan(), list_plan()], None);
+    let log = dir.path().join("tlb/usage.jsonl");
+    Arc::get_mut(&mut w.app).unwrap().usage = Some(tlb::usage::Usage::open(&log).unwrap());
+    let post = request("POST", "/todos", Some(7), Some(json!({"title": "buy milk"})));
+    w.app.serve(&post, &Hints { intent: Some("add a todo".into()), ..Hints::default() }).unwrap();
+    w.app.serve(&post, &Hints::default()).unwrap();
+    w.app.serve(&request("GET", "/todos", Some(7), None), &Hints::default()).unwrap();
+    error(&w, &request("POST", "/todos", None, None));
+    error(&w, &request("GET", "/todoss", Some(7), None));
+
+    let all = tlb::usage::summarize(&log).unwrap();
+    assert_eq!((all["todos.create"].calls, all["todos.create"].refusals), (3, 1));
+    assert_eq!(all["todos.list"].calls, 1);
+    assert_eq!(all[""].calls, 1);
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.contains(r#""route":"/todos""#) && !text.contains("buy milk"), "{text}");
+
+    let api = tlb::openapi::document(&w.app.registry.read().unwrap(), &w.app.store);
+    let create = &api["paths"]["/todos"]["post"];
+    assert_eq!(create["operationId"], "todos.create");
+    assert_eq!(create["summary"], "add a todo");
+    assert_eq!(create["requestBody"]["required"], true);
+    assert_eq!(create["requestBody"]["content"]["application/json"]["schema"]["properties"]["title"]["type"], "string");
+    let row = &create["responses"]["201"]["content"]["application/json"]["schema"];
+    assert_eq!(row["properties"]["id"]["type"], "integer");
+    assert_eq!(row["properties"]["done"]["type"], "boolean");
+    let list = &api["paths"]["/todos"]["get"];
+    assert_eq!(list["responses"]["200"]["content"]["application/json"]["schema"]["type"], "array");
+    assert_eq!(list["security"], json!([{"bearer": []}]));
+}

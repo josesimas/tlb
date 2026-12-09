@@ -87,6 +87,69 @@ pub fn run(
     })
 }
 
+/// How a request differs from what its contract takes, beyond a bad value.
+#[derive(Debug, Default, PartialEq)]
+pub struct Drift {
+    /// Fields the contract has never heard of: `(part, name)`.
+    pub unknown: Vec<(&'static str, String)>,
+    /// Body fields sent as another type than the contract takes: `(name, takes, sent)`.
+    pub retyped: Vec<(String, String, &'static str)>,
+}
+
+impl Drift {
+    pub fn of(endpoint: &Endpoint, request: &Request) -> Drift {
+        let mut drift = Drift::default();
+        for (name, _) in &request.query {
+            if !endpoint.query.properties.contains_key(name) {
+                drift.unknown.push(("query", name.clone()));
+            }
+        }
+        if let Some(Value::Object(body)) = &request.body {
+            for (name, value) in body {
+                match endpoint.body.properties.get(name) {
+                    None => drift.unknown.push(("body", name.clone())),
+                    Some(schema) => {
+                        let takes = types_of(schema);
+                        let sent = type_of(value);
+                        let fits = takes.is_empty()
+                            || takes.contains(&sent)
+                            || (sent == "integer" && takes.contains(&"number"));
+                        // A null where none is taken is a bad value, not another type.
+                        if !fits && sent != "null" {
+                            drift.retyped.push((name.clone(), takes.join(" or "), sent));
+                        }
+                    }
+                }
+            }
+        }
+        drift.unknown.dedup();
+        drift
+    }
+}
+
+/// The request without the fields its contract doesn't know.
+pub fn without_unknown(request: &Request, drift: &Drift) -> Request {
+    let unknown = |part: &str, name: &str| drift.unknown.iter().any(|(p, n)| *p == part && n == name);
+    let mut known = request.clone();
+    known.query.retain(|(name, _)| !unknown("query", name));
+    if let Some(Value::Object(body)) = &mut known.body {
+        body.retain(|name, _| !unknown("body", name));
+    }
+    known
+}
+
+fn type_of(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 /// Everything the steps may bind: the caller, and the checked input.
 pub fn params(
     endpoint: &Endpoint,

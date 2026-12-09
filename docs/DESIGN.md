@@ -338,6 +338,16 @@ flowchart TD
 An extension goes through the same compiler and the same verification as a new contract, with
 one extra check: the previous version's test must still pass.
 
+As built (phase 3): an extension keeps the contract's `version` and adds a `revision`, shown as
+`todos.create@1.1`. The compatibility gate compares the contract before and after (every input
+still taken with the same type, nothing newly required, the same status, every answered column
+still answered) and then reruns every request the contract was made for, each kept as its own
+file in `tlb/tests`. When a compilation or an extension changes a table, every other contract
+on that table is prepared and tested again before anything is registered; one that fails means
+the change is undone. A conflict is told from a bad value by the JSON type alone: a known body
+field sent as another type is a 409, anything else that doesn't fit is a 422. A new major
+version is made by a person editing the file; two versions are not served side by side.
+
 ## 6. Request paths
 
 ### 6.1 A hit

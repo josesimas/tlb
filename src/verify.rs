@@ -236,7 +236,10 @@ pub fn isolated(
         .matches(&request.path)
         .ok_or("the request doesn't fit the route's own path")?;
     let params = executor::params(endpoint, &stranger, path_values)
-        .map_err(|e| format!("the route refuses the request it was made for: {}", e.message))?;
+        .map_err(|e| format!(
+            "the plan doesn't take the request it was made for: {}",
+            e.details.as_ref().and_then(|d| d[0]["message"].as_str()).unwrap_or(&e.message)
+        ))?;
     store.stranger_test(&contract.steps, &params, &owned, &Value::from(id))
 }
 
@@ -301,12 +304,27 @@ impl SavedTest {
         policy: &Policy,
     ) -> Result<(), String> {
         let request = self.request();
-        let (endpoint, path_values) = registry
+        let (endpoint, _) = registry
             .find(&request.method, &request.path)
             .ok_or("no contract answers its request any more")?;
         if endpoint.contract.id != self.contract {
             return Err(format!("its request is now answered by {}", endpoint.contract.id));
         }
+        self.run_on(endpoint, store, policy)
+    }
+
+    /// The same, against a contract that may not be registered yet.
+    pub fn run_on(
+        &self,
+        endpoint: &Endpoint,
+        store: &SqliteStore,
+        policy: &Policy,
+    ) -> Result<(), String> {
+        let request = self.request();
+        let path_values = endpoint
+            .template
+            .matches(&request.path)
+            .ok_or("its request doesn't fit the contract's path any more")?;
         let params = executor::params(endpoint, &request, path_values)
             .map_err(|e| format!("the contract refuses its request: {}", e.message))?;
         match store.dry_run(&endpoint.contract.steps, &params) {
@@ -316,6 +334,122 @@ impl SavedTest {
             Err(e) => return Err(format!("it fails when run: {e}")),
         }
         isolated(store, policy, endpoint, &request)
+    }
+}
+
+/// The saved tests of one contract: the request it was made for and one for each extension.
+pub fn tests_of(dir: &std::path::Path, contract: &str) -> Vec<SavedTest> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&format!("{contract}.")) && n.ends_with(".test.yaml"))
+        })
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .filter_map(|file| std::fs::read_to_string(file).ok())
+        .filter_map(|text| serde_yaml_ng::from_str::<SavedTest>(&text).ok())
+        .filter(|test| test.contract == contract)
+        .collect()
+}
+
+/// Gate 6: a contract may grow, and nothing its callers rely on may change. `old` and `new`
+/// are the same contract before and after; `tests` are the requests the old one was made for.
+pub fn compatible(
+    old: &Endpoint,
+    new: &Endpoint,
+    tests: &[SavedTest],
+    store: &SqliteStore,
+    policy: &Policy,
+) -> Result<(), String> {
+    for (what, was, is) in [
+        ("path", &old.contract.input.path, &new.contract.input.path),
+        ("query", &old.contract.input.query, &new.contract.input.query),
+        ("body", &old.contract.input.body, &new.contract.input.body),
+    ] {
+        let empty = Value::Null;
+        let (was, is) = (was.as_ref().unwrap_or(&empty), is.as_ref().unwrap_or(&empty));
+        for (name, schema) in was["properties"].as_object().into_iter().flatten() {
+            let now = &is["properties"][name];
+            if now.is_null() {
+                return Err(format!("it no longer takes {name} in the {what}"));
+            }
+            if now["type"] != schema["type"] {
+                return Err(format!("{name} in the {what} changed type"));
+            }
+        }
+        let required = |schema: &Value| -> Vec<String> {
+            schema["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        };
+        let before = required(was);
+        if let Some(name) = required(is).into_iter().find(|n| !before.contains(n)) {
+            return Err(format!("{name} in the {what} became required"));
+        }
+    }
+
+    if old.contract.output.status != new.contract.output.status {
+        return Err("it answers with another status".into());
+    }
+    // Every column a caller could have read is still given, by a step of the same name.
+    let columns = |endpoint: &Endpoint| -> Result<BTreeMap<String, Vec<String>>, String> {
+        let infos = store.check(&endpoint.contract.steps).map_err(|e| e.to_string())?;
+        Ok(endpoint
+            .contract
+            .steps
+            .iter()
+            .zip(infos)
+            .map(|(step, info)| (step.name.clone(), info.columns))
+            .collect())
+    };
+    let (before, after) = (columns(old)?, columns(new)?);
+    let mut used = Vec::new();
+    references(&old.contract.output.body, &mut used);
+    let mut still = Vec::new();
+    references(&new.contract.output.body, &mut still);
+    for reference in &used {
+        if !still.contains(reference) {
+            return Err(format!("its answer no longer holds ${}", reference.0));
+        }
+        let now = after.get(&reference.0).cloned().unwrap_or_default();
+        for column in before.get(&reference.0).into_iter().flatten() {
+            if reference.1.as_ref().is_none_or(|c| c == column) && !now.contains(column) {
+                return Err(format!("its answer lost the field {column}"));
+            }
+        }
+    }
+
+    for test in tests {
+        test.run_on(new, store, policy).map_err(|why| {
+            format!(
+                "the request {} {} it was made for no longer works: {why}",
+                test.request.method, test.request.path
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Every `$step` and `$step.column` in an output mapping.
+fn references(body: &Value, out: &mut Vec<(String, Option<String>)>) {
+    match body {
+        Value::String(s) => {
+            if let Some((step, column)) = crate::registry::reference(s) {
+                out.push((step.to_string(), column.map(String::from)));
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|v| references(v, out)),
+        Value::Object(map) => map.values().for_each(|v| references(v, out)),
+        _ => {}
     }
 }
 
