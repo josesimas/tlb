@@ -108,6 +108,8 @@ missing required field or a bad value stays a 422. Frozen, nothing is ever exten
   it off. Don't commit it.
 - [sdk/tlb.ts](sdk/tlb.ts) is a small fetch client that sends the hints and the token and turns
   error answers into a `TlbError` with its code.
+  [examples/todo-frontend](examples/todo-frontend) is a todo page built on it, with a panel
+  that shows which calls were compiled.
 
 ### Logic beyond SQL
 

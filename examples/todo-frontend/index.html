@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Todos</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Todos</h1>
+        <label class="who">
+          Signed in as
+          <select id="user" aria-label="Signed in as"></select>
+        </label>
+      </header>
+
+      <p id="summary" class="summary" aria-live="polite">&nbsp;</p>
+
+      <form id="add" autocomplete="off">
+        <input id="title" name="title" placeholder="What needs doing?" aria-label="New todo" maxlength="200" required />
+        <button type="submit">Add</button>
+      </form>
+
+      <nav id="filters" aria-label="Show">
+        <button type="button" data-filter="all" aria-pressed="true">All</button>
+        <button type="button" data-filter="open" aria-pressed="false">Open</button>
+        <button type="button" data-filter="done" aria-pressed="false">Done</button>
+      </nav>
+
+      <p id="notice" class="notice" role="status" hidden></p>
+      <ul id="todos" aria-label="Todos"></ul>
+      <p id="empty" class="empty" hidden>Nothing here.</p>
+
+      <section class="backend" aria-labelledby="backend-heading">
+        <h2 id="backend-heading">What the backend did</h2>
+        <p class="hint">
+          Every call the page makes, newest first. A call marked <span class="tag compiled">compiled</span>
+          created or extended its endpoint; the others were served from the contract it left.
+        </p>
+        <ol id="calls"></ol>
+      </section>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
