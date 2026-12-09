@@ -2,11 +2,14 @@
 //! process; in explore mode a request with no contract has one compiled for it by TUD.
 //! See docs/DESIGN.md.
 
+pub mod auth;
 pub mod compiler;
 pub mod contract;
 pub mod error;
 pub mod executor;
 pub mod explore;
+pub mod policy;
 pub mod registry;
 pub mod server;
 pub mod store;
+pub mod verify;

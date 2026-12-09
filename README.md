@@ -40,17 +40,62 @@ Without `--explore`, TLB is frozen: it serves the contracts in `tlb/contracts` f
 file, needs neither TUD nor a model, and answers 404 to anything else. `tlb check` checks the
 contracts against the database without serving.
 
+### Who is calling
+
+`--dev-auth` trusts the `TLB-Dev-User` header (and `TLB-Dev-Role`), which is only fit for a
+machine nobody else can reach. For anything else, set `TLB_TOKEN_SECRET` to a secret of 32
+characters or more and have whatever signs your users in give them a JWT signed with it (HS256):
+`sub` is who they are, `role` their role if any, `exp` when it stops working. Clients send it as
+`Authorization: Bearer <token>`. `tlb token --sub 7 --role admin` prints one to try things with.
+
+### Who may do what
+
+`tlb/policy.toml` is written by a person and applied by fixed code: before a route is compiled,
+while its plan is checked, and on every call. Without the file, every table is private to the
+caller who writes to it.
+
+```toml
+[defaults]
+new_entities = "owned"           # owned | shared-read | deny
+owner_column = "owner_id"
+
+[entity.todos]
+owner = "owner_id"               # rows belong to the caller who created them
+
+[entity.products]
+private = ["cost"]               # no contract may read or write it
+read = "public"                  # public | user | owner | role:<name> | deny
+write = "role:admin"
+
+[routes]
+deny = ["/admin/**"]
+```
+
+### What a plan has to pass
+
+A plan from the model becomes a contract only if its values are bound and not written into the
+SQL, it stays within the tables and columns the policy allows, it changes the schema only by
+adding to it, and it passes the stranger test: the same request is run for a caller who owns
+nothing, inside a transaction that is rolled back, and must neither change a row of anyone
+else's nor get an answer that depends on one. The request is kept in `tlb/tests`, and `tlb test`
+runs every contract's test again without keeping anything.
+
+A path a letter or two away from a known one (`/todoss`) is answered 404 with `did_you_mean`
+and nothing is compiled; `TLB-Create: true` says the name is meant. A refusal is remembered for
+a minute, and one caller may start 30 compilations a minute.
+
+### Hints
+
 Two optional headers help the first call: `TLB-Intent` (a sentence on what the call should do)
 and `TLB-Returns` (the JSON Schema of the response expected). Plain-language rules for the
 server side go in `tlb/app.md`.
 
 ## What isn't there yet
 
-- **Sign-in.** `--dev-auth` trusts the `TLB-Dev-User` header as the caller, which is only fit for
-  a machine nobody else can reach. Without it nobody is signed in.
-- **Policy.** Every new table is private to the caller who writes to it; there is no way yet to
-  say otherwise, or to protect a route or a column.
+- **Signing in.** TLB checks tokens; it doesn't issue them, and has no users table of its own.
+- **Ownership through another table.** A row is someone's only by a column of its own table. An
+  order line that belongs to a caller through its order isn't understood yet.
 - **Changing a contract.** A field the first call didn't send is refused afterwards; contracts
   are not extended or versioned yet.
 
-These are phases 2 and 3 of the build order in the design.
+The last is phase 3 of the build order in the design.

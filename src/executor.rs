@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
-use crate::contract::{AUTH_USER, Auth};
+use crate::contract::{AUTH_ROLE, AUTH_USER, Auth};
 use crate::error::ApiError;
+use crate::policy::{Kind, Policy};
 use crate::registry::{Endpoint, Part, Registry, reference};
 use crate::store::{SqliteStore, StoreError};
 
@@ -19,6 +20,23 @@ pub struct Request {
     pub body: Option<Value>,
     /// Who is calling, if the gateway knows.
     pub user: Option<Value>,
+    /// Their role, if they have one.
+    pub role: Option<String>,
+}
+
+impl Request {
+    /// Checks that the caller is someone `auth` lets in.
+    pub fn allowed_by(&self, auth: &Auth) -> Result<(), ApiError> {
+        match auth {
+            Auth::Public => Ok(()),
+            _ if self.user.is_none() => Err(ApiError::unauthenticated()),
+            Auth::User => Ok(()),
+            Auth::Role(role) if self.role.as_ref() == Some(role) => Ok(()),
+            Auth::Role(role) => Err(ApiError::forbidden(format!(
+                "This endpoint is for callers with the role {role}."
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -29,18 +47,27 @@ pub struct Reply {
     pub contract: String,
 }
 
-pub fn run(registry: &Registry, store: &SqliteStore, request: &Request) -> Result<Reply, ApiError> {
+pub fn run(
+    registry: &Registry,
+    store: &SqliteStore,
+    policy: &Policy,
+    request: &Request,
+) -> Result<Reply, ApiError> {
     let (endpoint, path_values) = registry
         .find(&request.method, &request.path)
         .ok_or_else(|| ApiError::unknown_route(&request.method, &request.path))?;
     let contract = &endpoint.contract;
 
-    let mut params = BTreeMap::new();
-    if contract.auth != Auth::Public {
-        let user = request.user.clone().ok_or_else(ApiError::unauthenticated)?;
-        params.insert(AUTH_USER.to_string(), user);
+    // The contract says who it was written for; the policy says who may call today. Both hold.
+    request.allowed_by(&contract.auth)?;
+    if let Some(entity) = endpoint.template.entity() {
+        let kind = Kind::of(&request.method, endpoint.template.params().next().is_some());
+        match policy.rule(&entity, kind) {
+            Some(rule) => request.allowed_by(&rule.auth)?,
+            None => return Err(ApiError::forbidden("The policy doesn't allow this.")),
+        }
     }
-    params.extend(inputs(endpoint, request, path_values)?);
+    let params = params(endpoint, request, path_values)?;
 
     let results = store
         .execute(&contract.steps, &params, endpoint.read_only)
@@ -58,6 +85,23 @@ pub fn run(registry: &Registry, store: &SqliteStore, request: &Request) -> Resul
         body: shape(&contract.output.body, &results),
         contract: contract.label(),
     })
+}
+
+/// Everything the steps may bind: the caller, and the checked input.
+pub fn params(
+    endpoint: &Endpoint,
+    request: &Request,
+    path_values: BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Value>, ApiError> {
+    let mut params = BTreeMap::new();
+    if endpoint.contract.auth != Auth::Public {
+        let user = request.user.clone().ok_or_else(ApiError::unauthenticated)?;
+        params.insert(AUTH_USER.to_string(), user);
+        let role = request.role.clone().map_or(Value::Null, Value::from);
+        params.insert(AUTH_ROLE.to_string(), role);
+    }
+    params.extend(inputs(endpoint, request, path_values)?);
+    Ok(params)
 }
 
 /// Checks the three parts of the input against their schemas and gives every declared

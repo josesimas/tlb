@@ -646,6 +646,15 @@ described under [open questions](#14-open-questions).
 The generated test is kept next to the contract and becomes part of the project's test suite,
 as model 3 proposes.
 
+As built (phase 2), gate 3 only looks for `:auth_user`; the real check is gate 5, which doesn't
+read the SQL at all. The sample request is run for a caller who owns nothing, on the writer,
+inside transactions that are rolled back. The rows that caller doesn't own must be unchanged
+afterwards, and the answer must be the same with those rows deleted. That holds for a list, a
+single row and a count alike, and a plan can't pass it by naming the parameter without using
+it. Gate 2 uses what SQLite's authorizer reports while each statement is prepared (every table
+and column read or written), not a reading of the SQL text. Gate 6 waits for phase 3, which is
+when contracts start to change.
+
 ### 8.3 Refusing
 
 The compiler has three ways to say no, and each tells the developer what to do next.
@@ -664,13 +673,9 @@ the server. Those come from two files written by a person. TLB never edits them.
 ### 9.1 `policy.toml`: who may do what
 
 ```toml
-[auth]
-sessions = "bearer"              # how callers are identified
-user_table = "users"
-
 [defaults]
-new_entities = "owned"           # owned | public-read | deny
-anonymous = "deny"
+new_entities = "owned"           # owned | shared-read | deny
+owner_column = "owner_id"
 
 [entity.todos]
 owner = "owner_id"               # rows belong to the caller who created them
@@ -694,6 +699,13 @@ execution (may this caller use this contract, and what are the `auth_` parameter
 
 With `new_entities = "owned"`, a table nobody declared is private to each caller by default.
 A developer has to write a line to make data shared.
+
+Callers are identified by a JWT signed with a shared secret (HS256, `TLB_TOKEN_SECRET`): `sub`
+is bound as `:auth_user` and `role` as `:auth_role`. TLB checks tokens and doesn't issue them.
+A contract records who it was compiled for (`auth: user`, `public` or `role:admin`), and the
+policy is consulted again on every call, so tightening the policy closes contracts that
+already exist. A role stands above ownership: `write = "role:admin"` lets an admin change any
+row.
 
 ### 9.2 `app.md`: what must happen
 

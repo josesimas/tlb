@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use jsonschema::Validator;
 use serde_json::Value;
 
-use crate::contract::{AUTH_PREFIX, AUTH_USER, Auth, Contract, Expect};
+use crate::contract::{AUTH_PREFIX, AUTH_ROLE, AUTH_USER, Auth, Contract, Expect};
 use crate::store::SqliteStore;
 
 /// A path template such as `/todos/{id}`.
@@ -74,6 +74,11 @@ impl Template {
             }
         }
         Some(values)
+    }
+
+    /// What the route is about, as a table would be called: the first fixed segment.
+    pub fn entity(&self) -> Option<String> {
+        self.first_literal().map(|s| s.replace('-', "_"))
     }
 
     /// The first fixed segment, which names what the route is about.
@@ -312,6 +317,7 @@ fn check(contract: Contract, store: &SqliteStore) -> Result<Endpoint> {
     let mut available = inputs;
     if c.auth != Auth::Public {
         available.insert(AUTH_USER.to_string());
+        available.insert(AUTH_ROLE.to_string());
     }
     let infos = store.check(&c.steps).map_err(|e| anyhow!("{e}"))?;
     let mut steps: BTreeMap<&str, (Expect, &[String])> = BTreeMap::new();
@@ -321,8 +327,8 @@ fn check(contract: Contract, store: &SqliteStore) -> Result<Endpoint> {
         }
         for param in &info.params {
             if !available.contains(param) {
-                if param == AUTH_USER {
-                    bail!("step {} binds :{AUTH_USER}, but the contract is public", step.name);
+                if param == AUTH_USER || param == AUTH_ROLE {
+                    bail!("step {} binds :{param}, but the contract is public", step.name);
                 }
                 bail!("step {} binds :{param}, which nothing provides", step.name);
             }

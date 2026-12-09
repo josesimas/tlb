@@ -10,15 +10,21 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::Value;
 
+use crate::auth::{Caller, Tokens};
 use crate::error::ApiError;
 use crate::executor::{self, Reply, Request};
 use crate::explore::{Explore, Hints};
+use crate::policy::Policy;
 use crate::registry::Registry;
 use crate::store::SqliteStore;
 
 /// Names the caller when `dev_auth` is on. A stand-in until sessions exist; never for a
 /// machine anyone else can reach.
 pub const DEV_USER_HEADER: &str = "tlb-dev-user";
+/// The caller's role when `dev_auth` is on.
+pub const DEV_ROLE_HEADER: &str = "tlb-dev-role";
+/// Says an unusual name is meant, when it would otherwise be taken for a slip.
+pub const CREATE_HEADER: &str = "tlb-create";
 /// Names the contract that answered.
 pub const CONTRACT_HEADER: &str = "tlb-contract";
 /// Set on the answer to the call that made its contract.
@@ -34,6 +40,10 @@ const GATE_WAIT: Duration = Duration::from_secs(30);
 pub struct App {
     pub registry: RwLock<Registry>,
     pub store: SqliteStore,
+    /// Who may do what.
+    pub policy: Policy,
+    /// Checks the signed tokens callers send. None: nobody can sign in that way.
+    pub tokens: Option<Tokens>,
     /// Trust the `TLB-Dev-User` header as the caller's identity.
     pub dev_auth: bool,
     /// Compiles a contract on a miss. None: frozen, and a miss is a 404.
@@ -47,6 +57,8 @@ impl App {
         App {
             registry: RwLock::new(registry),
             store,
+            policy: Policy::default(),
+            tokens: None,
             dev_auth,
             explore,
             gate: RwLock::new(()),
@@ -60,6 +72,10 @@ impl App {
     /// Answers a request from its contract, compiling one first if there is none and this is
     /// explore mode. The flag says whether this call made the contract.
     pub fn serve(&self, request: &Request, hints: &Hints) -> Result<(Reply, bool), ApiError> {
+        // A denied path is denied whether or not something would answer it.
+        if self.policy.route_denied(&request.path) {
+            return Err(ApiError::forbidden("The policy doesn't allow this."));
+        }
         if let Some(reply) = self.serve_known(request) {
             return reply.map(|r| (r, false));
         }
@@ -92,7 +108,7 @@ impl App {
         } else {
             None
         };
-        Some(executor::run(&self.registry(), &self.store, request))
+        Some(executor::run(&self.registry(), &self.store, &self.policy, request))
     }
 
     fn wait_at_gate(&self) -> Result<RwLockReadGuard<'_, ()>, ApiError> {
@@ -170,24 +186,39 @@ fn request(
                 .map_err(|e| ApiError::bad_request(format!("The body isn't JSON: {e}")))?,
         )
     };
-    let user = match headers.get(DEV_USER_HEADER) {
-        Some(value) if app.dev_auth => {
-            let text = value
-                .to_str()
-                .map_err(|_| ApiError::bad_request("The caller's name isn't text."))?
-                .trim();
-            // Ids are usually numbers, and a number binds as one.
-            Some(text.parse::<i64>().map_or(Value::from(text), Value::from))
-        }
-        _ => None,
-    };
+    let caller = caller(app, headers)?;
     Ok(Request {
         method: method.as_str().to_string(),
         path: uri.path().to_string(),
         query: parse_query(query.unwrap_or_default())?,
         body,
-        user,
+        user: caller.as_ref().map(|c| c.user.clone()),
+        role: caller.and_then(|c| c.role),
     })
+}
+
+/// Who is calling: whoever a signed token names, or with `dev_auth` whoever the request says.
+/// A token that doesn't check out is an error, not an anonymous call.
+fn caller(app: &App, headers: &HeaderMap) -> Result<Option<Caller>, ApiError> {
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim);
+    if let Some(tokens) = &app.tokens
+        && let Some(token) = text("authorization").and_then(|a| {
+            a.strip_prefix("Bearer ").or_else(|| a.strip_prefix("bearer "))
+        })
+    {
+        return tokens.verify(token.trim()).map(Some).map_err(|why| {
+            ApiError::new(401, "unauthenticated", format!("The token isn't accepted: {why}."))
+        });
+    }
+    if app.dev_auth
+        && let Some(user) = text(DEV_USER_HEADER).filter(|u| !u.is_empty())
+    {
+        return Ok(Some(Caller {
+            user: Caller::id(user),
+            role: text(DEV_ROLE_HEADER).filter(|r| !r.is_empty()).map(String::from),
+        }));
+    }
+    Ok(None)
 }
 
 fn hints(headers: &HeaderMap) -> Result<Hints, ApiError> {
@@ -207,6 +238,7 @@ fn hints(headers: &HeaderMap) -> Result<Hints, ApiError> {
     Ok(Hints {
         intent: text(INTENT_HEADER)?.filter(|s| !s.is_empty()).map(String::from),
         returns,
+        create: text(CREATE_HEADER)?.is_some_and(|v| v.eq_ignore_ascii_case("true")),
     })
 }
 

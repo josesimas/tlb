@@ -8,6 +8,8 @@ use serde_json::Value;
 
 /// The parameter that carries the authenticated caller. Client input can never set it.
 pub const AUTH_USER: &str = "auth_user";
+/// The parameter that carries the caller's role, or NULL.
+pub const AUTH_ROLE: &str = "auth_role";
 /// Names with this prefix belong to the gateway, not to the client.
 pub const AUTH_PREFIX: &str = "auth_";
 
@@ -72,14 +74,40 @@ pub struct Route {
     pub path: String,
 }
 
-/// Who may call. Roles come with the policy engine; a contract that isn't marked public needs
-/// an authenticated caller.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+/// Who may call: `public`, `user` (anyone signed in) or `role:<name>`. A contract that doesn't
+/// say needs a signed-in caller.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum Auth {
     Public,
     #[default]
     User,
+    Role(String),
+}
+
+impl TryFrom<String> for Auth {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Auth, String> {
+        Ok(match s.as_str() {
+            "public" => Auth::Public,
+            "user" => Auth::User,
+            other => match other.strip_prefix("role:") {
+                Some(role) if !role.is_empty() => Auth::Role(role.to_string()),
+                _ => return Err(format!("{s:?} isn't public, user or role:<name>")),
+            },
+        })
+    }
+}
+
+impl From<Auth> for String {
+    fn from(auth: Auth) -> String {
+        match auth {
+            Auth::Public => "public".into(),
+            Auth::User => "user".into(),
+            Auth::Role(role) => format!("role:{role}"),
+        }
+    }
 }
 
 /// JSON Schemas for the three places input comes from. Each must describe an object whose

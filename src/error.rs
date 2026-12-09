@@ -9,6 +9,8 @@ pub struct ApiError {
     pub message: String,
     /// More about the failure, such as each input error.
     pub details: Option<Value>,
+    /// The path that was probably meant.
+    pub did_you_mean: Option<String>,
 }
 
 impl ApiError {
@@ -18,7 +20,12 @@ impl ApiError {
             code,
             message: message.into(),
             details: None,
+            did_you_mean: None,
         }
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> ApiError {
+        ApiError::new(403, "forbidden", message)
     }
 
     pub fn bad_request(message: impl Into<String>) -> ApiError {
@@ -39,10 +46,8 @@ impl ApiError {
 
     pub fn invalid_input(errors: Vec<Value>) -> ApiError {
         ApiError {
-            status: 422,
-            code: "invalid_input",
-            message: "The input doesn't fit this endpoint.".into(),
             details: Some(Value::Array(errors)),
+            ..ApiError::new(422, "invalid_input", "The input doesn't fit this endpoint.")
         }
     }
 
@@ -54,6 +59,9 @@ impl ApiError {
         let mut error = json!({ "code": self.code, "message": self.message });
         if let Some(details) = &self.details {
             error["details"] = details.clone();
+        }
+        if let Some(path) = &self.did_you_mean {
+            error["did_you_mean"] = path.as_str().into();
         }
         json!({ "error": error })
     }

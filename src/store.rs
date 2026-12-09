@@ -1,7 +1,7 @@
 //! TLB's own way into the SQLite file: one connection that writes, a few that only read, and a
 //! guard on all of them. TUD is not involved. docs/DESIGN.md, section 7.4.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -74,6 +74,34 @@ pub struct StatementInfo {
     pub columns: Vec<String>,
     /// Those of them that come straight from a table column declared BOOLEAN.
     pub booleans: Vec<String>,
+    /// Those that come straight from a table column of any type, not from a sum or a count.
+    pub plain: Vec<String>,
+    /// Every table column it reads, as SQLite reports them: in what it selects, filters on or
+    /// returns.
+    pub reads: BTreeSet<(String, String)>,
+    /// The tables it inserts into, updates or deletes from.
+    pub writes: BTreeSet<String>,
+    /// The table columns an UPDATE sets.
+    pub updates: BTreeSet<(String, String)>,
+}
+
+impl StatementInfo {
+    /// Every table it reads or writes.
+    pub fn tables(&self) -> BTreeSet<&str> {
+        self.reads
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .chain(self.writes.iter().map(String::as_str))
+            .collect()
+    }
+}
+
+/// What the guard saw a statement reach for while it was prepared.
+#[derive(Default)]
+struct Seen {
+    reads: BTreeSet<(String, String)>,
+    writes: BTreeSet<String>,
+    updates: BTreeSet<(String, String)>,
 }
 
 /// A connection and the switch of its guard. The guard is on while a contract's statements are
@@ -81,6 +109,8 @@ pub struct StatementInfo {
 struct Guarded {
     conn: Connection,
     guard: Arc<AtomicBool>,
+    /// Filled in by the guard while a statement is being checked.
+    seen: Arc<Mutex<Option<Seen>>>,
 }
 
 impl Guarded {
@@ -89,15 +119,30 @@ impl Guarded {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.set_prepared_statement_cache_capacity(256);
         let guard = Arc::new(AtomicBool::new(false));
-        let on = guard.clone();
+        let seen: Arc<Mutex<Option<Seen>>> = Arc::default();
+        let (on, notes) = (guard.clone(), seen.clone());
         conn.authorizer(Some(move |ctx: AuthContext<'_>| {
-            if on.load(Ordering::SeqCst) {
-                authorize(ctx.action)
-            } else {
-                Authorization::Allow
+            if !on.load(Ordering::SeqCst) {
+                return Authorization::Allow;
             }
+            if let Some(seen) = notes.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                match ctx.action {
+                    AuthAction::Read { table_name, column_name } => {
+                        seen.reads.insert((table_name.into(), column_name.into()));
+                    }
+                    AuthAction::Update { table_name, column_name } => {
+                        seen.writes.insert(table_name.into());
+                        seen.updates.insert((table_name.into(), column_name.into()));
+                    }
+                    AuthAction::Insert { table_name } | AuthAction::Delete { table_name } => {
+                        seen.writes.insert(table_name.into());
+                    }
+                    _ => {}
+                }
+            }
+            authorize(ctx.action)
         }))?;
-        Ok(Guarded { conn, guard })
+        Ok(Guarded { conn, guard, seen })
     }
 
     /// Runs `work` with the guard on.
@@ -211,7 +256,15 @@ impl SqliteStore {
                 single_statement(&step.sql)
                     .map_err(|m| StoreError::Failed(format!("step {}: {m}", step.name)))?;
                 db.guarded(|conn| -> Result<StatementInfo, StoreError> {
-                    let stmt = conn.prepare(&step.sql)?;
+                    *db.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(Seen::default());
+                    let prepared = conn.prepare(&step.sql);
+                    let seen = db
+                        .seen
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .unwrap_or_default();
+                    let stmt = prepared?;
                     let mut params = Vec::new();
                     for i in 1..=stmt.parameter_count() {
                         match stmt.parameter_name(i) {
@@ -226,6 +279,11 @@ impl SqliteStore {
                             }
                         }
                     }
+                    let plain = stmt
+                        .columns()
+                        .filter(|c| c.decl_type().is_some())
+                        .map(|c| c.name().to_string())
+                        .collect();
                     let booleans = stmt
                         .columns()
                         .filter(|c| {
@@ -239,6 +297,10 @@ impl SqliteStore {
                         read_only: stmt.readonly(),
                         columns: stmt.column_names().map(|c| c.to_string()).collect(),
                         booleans,
+                        plain,
+                        reads: seen.reads,
+                        writes: seen.writes,
+                        updates: seen.updates,
                     })
                 })
                 .map_err(|e| match e {
@@ -287,6 +349,96 @@ impl SqliteStore {
         }
     }
 
+    /// Runs the steps as `execute` does and then undoes them: what would happen, without it
+    /// happening.
+    pub fn dry_run(
+        &self,
+        steps: &[Step],
+        params: &BTreeMap<String, Value>,
+    ) -> Result<BTreeMap<String, Value>, StoreError> {
+        let db = self.writer();
+        db.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = db.guarded(|conn| run_steps(conn, steps, params));
+        let _ = db.conn.execute_batch("ROLLBACK");
+        result
+    }
+
+    /// Checks that a caller who owns nothing can't reach what others own. `params` are those of
+    /// a call by `stranger`, and `owned` the tables whose rows belong to callers, each with the
+    /// column that says whose. Two things must hold, and nothing is kept either way:
+    ///
+    /// - running the steps leaves every row the stranger doesn't own as it was;
+    /// - the stranger gets the same answer whether or not those rows exist.
+    ///
+    /// The second covers lists, single rows and totals alike. Err says which failed.
+    pub fn stranger_test(
+        &self,
+        steps: &[Step],
+        params: &BTreeMap<String, Value>,
+        owned: &[(String, String)],
+        stranger: &Value,
+    ) -> Result<(), String> {
+        let db = self.writer();
+        let stranger = to_sql(stranger);
+        let begin = |db: &Guarded| db.conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string());
+        let rollback = |db: &Guarded| {
+            let _ = db.conn.execute_batch("ROLLBACK");
+        };
+        // What a run gives, in a form two runs can be compared by.
+        let outcome = |result: Result<BTreeMap<String, Value>, StoreError>| match result {
+            Ok(results) => Ok(serde_json::to_string(&results).unwrap_or_default()),
+            Err(StoreError::NotFound { .. }) => Ok("not found".to_string()),
+            Err(StoreError::Constraint(_)) => Ok("refused by a constraint".to_string()),
+            Err(e) => Err(format!("it fails when another caller runs it: {e}")),
+        };
+
+        // A value such as the time can differ between two runs for no reason of the plan's, so
+        // a difference has to show twice.
+        let mut differs = false;
+        for _ in 0..2 {
+            begin(&db)?;
+            let run = (|| {
+                let before = others(&db.conn, owned, &stranger)?;
+                let with = outcome(db.guarded(|conn| run_steps(conn, steps, params)))?;
+                let after = others(&db.conn, owned, &stranger)?;
+                Ok::<_, String>((before == after, with))
+            })();
+            rollback(&db);
+            let (untouched, with) = run?;
+            if !untouched {
+                return Err("another caller running it changes rows they don't own".into());
+            }
+
+            begin(&db)?;
+            let run = (|| {
+                // Hiding the rows can break references to them, which doesn't matter here.
+                db.conn
+                    .execute_batch("PRAGMA defer_foreign_keys = ON")
+                    .map_err(|e| e.to_string())?;
+                for (table, column) in owned {
+                    let sql = format!(
+                        "DELETE FROM {} WHERE {} IS NOT ?1",
+                        quote(table),
+                        quote(column)
+                    );
+                    db.conn
+                        .execute(&sql, [&stranger])
+                        .map_err(|e| e.to_string())?;
+                }
+                outcome(db.guarded(|conn| run_steps(conn, steps, params)))
+            })();
+            rollback(&db);
+            differs = with != run?;
+            if !differs {
+                break;
+            }
+        }
+        if differs {
+            return Err("what another caller gets back depends on rows they don't own".into());
+        }
+        Ok(())
+    }
+
     /// A fingerprint of the layout of `tables` (and their indexes), which changes when the
     /// layout does. Tables that don't exist count as empty.
     pub fn schema_hash(&self, tables: &[String]) -> Result<String, StoreError> {
@@ -318,6 +470,56 @@ impl SqliteStore {
             .conn
             .query_row("PRAGMA schema_version", [], |r| r.get(0))?)
     }
+}
+
+/// A fingerprint of every row of the owned tables that isn't the stranger's.
+fn others(
+    conn: &Connection,
+    owned: &[(String, String)],
+    stranger: &rusqlite::types::Value,
+) -> Result<String, String> {
+    let mut text = String::new();
+    for (table, column) in owned {
+        // Asked outright: SQLite reads an unknown name in double quotes as a piece of text,
+        // and the comparison below would then pass for every row.
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2 COLLATE NOCASE)",
+                [table, column],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !exists {
+            return Err(format!(
+                "{table} should say whose each row is in a column {column}, and has none"
+            ));
+        }
+        let sql = format!(
+            "SELECT * FROM {} WHERE {} IS NOT ?1 ORDER BY rowid",
+            quote(table),
+            quote(column)
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| {
+            format!("{table} should say whose each row is in a column {column}: {e}")
+        })?;
+        let width = stmt.column_count();
+        let mut rows = stmt.query([stranger]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            for i in 0..width {
+                let value = row.get_ref(i).map_err(|e| e.to_string())?;
+                text.push_str(&from_sql(value, None).to_string());
+                text.push('\u{1}');
+            }
+            text.push('\n');
+        }
+        text.push('\u{0}');
+    }
+    Ok(fingerprint(&text))
+}
+
+/// A name as SQL takes any name: in double quotes.
+fn quote(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 fn run_steps(
@@ -628,6 +830,89 @@ pub(crate) mod tests {
         assert_eq!(info[0].booleans, ["urgent"]);
         assert_eq!(info[1].booleans, ["urgent"]);
         assert_eq!(info[2].booleans, ["hurry"]);
+        assert_eq!(info[0].plain, ["id", "urgent", "done"]);
+        assert_eq!(info[2].plain, ["hurry"]);
+    }
+
+    #[test]
+    fn check_reports_what_a_statement_reaches_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&database(dir.path())).unwrap();
+        let info = store
+            .check(&[
+                step("SELECT title FROM todos WHERE owner_id = :auth_user", Expect::Many),
+                step("UPDATE todos SET done = 1 WHERE id = :id RETURNING title", Expect::One),
+                step("DELETE FROM todos WHERE id = :id", Expect::None),
+                step("SELECT 1 AS one", Expect::One),
+            ])
+            .unwrap();
+        let pairs = |set: &BTreeSet<(String, String)>| -> Vec<String> {
+            set.iter().map(|(t, c)| format!("{t}.{c}")).collect()
+        };
+        assert_eq!(pairs(&info[0].reads), ["todos.owner_id", "todos.title"]);
+        assert!(info[0].writes.is_empty());
+        assert_eq!(pairs(&info[1].updates), ["todos.done"]);
+        assert_eq!(pairs(&info[1].reads), ["todos.id", "todos.title"]);
+        assert!(info[2].writes.contains("todos"));
+        assert!(info[3].tables().is_empty());
+        assert_eq!(info[0].tables().into_iter().collect::<Vec<_>>(), ["todos"]);
+    }
+
+    #[test]
+    fn the_stranger_test_tells_scoped_plans_from_leaky_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&database(dir.path())).unwrap();
+        let owned = [("todos".to_string(), "owner_id".to_string())];
+        let stranger = json!("someone-else");
+        let test = |sql: &str, expect: Expect, extra: Value| {
+            let mut p = params(extra);
+            p.insert("auth_user".into(), stranger.clone());
+            store.stranger_test(&[step(sql, expect)], &p, &owned, &stranger)
+        };
+        let leak = "depends on rows they don't own";
+        let harm = "changes rows they don't own";
+
+        // Reads: a list, a single row and a total, each with and without the filter.
+        assert_eq!(test("SELECT id, title FROM todos WHERE owner_id = :auth_user", Expect::Many, json!({})), Ok(()));
+        assert!(test("SELECT id, title FROM todos", Expect::Many, json!({})).unwrap_err().contains(leak));
+        assert_eq!(test("SELECT title FROM todos WHERE id = :id AND owner_id = :auth_user", Expect::One, json!({"id": 1})), Ok(()));
+        assert!(test("SELECT title FROM todos WHERE id = :id", Expect::One, json!({"id": 1})).unwrap_err().contains(leak));
+        assert_eq!(test("SELECT count(*) AS n FROM todos WHERE owner_id = :auth_user", Expect::One, json!({})), Ok(()));
+        assert!(test("SELECT count(*) AS n FROM todos", Expect::One, json!({})).unwrap_err().contains(leak));
+
+        // Writes.
+        assert_eq!(test("UPDATE todos SET done = 1 WHERE id = :id AND owner_id = :auth_user RETURNING id", Expect::One, json!({"id": 1})), Ok(()));
+        assert!(test("UPDATE todos SET done = 1 WHERE id = :id RETURNING id", Expect::One, json!({"id": 1})).unwrap_err().contains(harm));
+        assert!(test("DELETE FROM todos WHERE id = :id", Expect::None, json!({"id": 2})).unwrap_err().contains(harm));
+        assert_eq!(test("INSERT INTO todos (title, owner_id) VALUES (:title, :auth_user) RETURNING title", Expect::One, json!({"title": "x"})), Ok(()));
+        // A row made for someone else is a row the caller doesn't own.
+        assert!(test("INSERT INTO todos (title, owner_id) VALUES (:title, 7) RETURNING title", Expect::One, json!({"title": "x"})).unwrap_err().contains(harm));
+
+        // Nothing of all that was kept.
+        let all = store
+            .execute(&[step("SELECT id, done FROM todos ORDER BY id", Expect::Many)], &BTreeMap::new(), true)
+            .unwrap();
+        assert_eq!(all["row"], json!([{"id": 1, "done": 0}, {"id": 2, "done": 0}]));
+
+        // A table that doesn't say whose its rows are can't be checked.
+        let wrong = [("todos".to_string(), "author".to_string())];
+        let p = params(json!({"auth_user": "x"}));
+        let e = store.stranger_test(&[step("SELECT 1 AS n", Expect::One)], &p, &wrong, &stranger);
+        assert!(e.unwrap_err().contains("should say whose"));
+    }
+
+    #[test]
+    fn a_dry_run_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&database(dir.path())).unwrap();
+        let gone = store
+            .dry_run(&[step("DELETE FROM todos RETURNING id", Expect::Many)], &BTreeMap::new())
+            .unwrap();
+        assert_eq!(gone["row"].as_array().unwrap().len(), 2);
+        let left = store
+            .execute(&[step("SELECT count(*) AS n FROM todos", Expect::One)], &BTreeMap::new(), true)
+            .unwrap();
+        assert_eq!(left["row"], json!({"n": 2}));
     }
 
     #[test]

@@ -4,11 +4,14 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 
+use tlb::auth::Tokens;
 use tlb::compiler::HttpTud;
 use tlb::explore::Explore;
+use tlb::policy::Policy;
 use tlb::registry::Registry;
 use tlb::server::{self, App};
 use tlb::store::SqliteStore;
+use tlb::verify::SavedTest;
 
 /// TLB, the living backend: serves the contracts in an application's folder from its TUD
 /// database.
@@ -43,6 +46,29 @@ enum Cmd {
         /// The token `tud serve` was started with.
         #[arg(long, env = "TUD_TOKEN", hide_env_values = true)]
         tud_token: Option<String>,
+        /// The secret that callers' tokens are signed with (JWT, HS256). A caller sends
+        /// `Authorization: Bearer <token>`; `sub` is who they are and `role` their role.
+        #[arg(long, env = "TLB_TOKEN_SECRET", hide_env_values = true)]
+        token_secret: Option<String>,
+    },
+    /// Run the saved test of every contract, keeping nothing: each still answers the request
+    /// it was made for, and a caller who owns nothing still can't reach what others own.
+    Test {
+        #[command(flatten)]
+        place: Place,
+    },
+    /// Print a signed token for trying things out, as a sign-in service would issue one.
+    Token {
+        /// Who the token says the caller is.
+        #[arg(long)]
+        sub: String,
+        #[arg(long)]
+        role: Option<String>,
+        /// How many seconds it is good for.
+        #[arg(long, default_value_t = 3600)]
+        ttl: i64,
+        #[arg(long, env = "TLB_TOKEN_SECRET", hide_env_values = true)]
+        token_secret: String,
     },
     /// Check the contracts against the database and list them.
     Check {
@@ -62,8 +88,16 @@ struct Place {
 }
 
 impl Place {
+    fn tlb(&self) -> PathBuf {
+        self.dir.join("tlb")
+    }
+
     fn contracts(&self) -> PathBuf {
-        self.dir.join("tlb").join("contracts")
+        self.tlb().join("contracts")
+    }
+
+    fn policy(&self) -> Result<Policy> {
+        Policy::load(&self.tlb().join("policy.toml"))
     }
 
     fn open(&self) -> Result<(Registry, SqliteStore)> {
@@ -128,6 +162,57 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Test { place } => {
+            let (registry, store) = place.open()?;
+            let policy = place.policy()?;
+            let dir = place.tlb().join("tests");
+            let mut files: Vec<PathBuf> = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries.filter_map(|e| e.ok().map(|e| e.path())).collect(),
+                Err(_) => Vec::new(),
+            };
+            files.retain(|p| p.to_string_lossy().ends_with(".test.yaml"));
+            files.sort();
+            let mut failed = 0;
+            for file in &files {
+                let test: SavedTest = serde_yaml_ng::from_str(&std::fs::read_to_string(file)?)
+                    .with_context(|| format!("{} isn't a test", file.display()))?;
+                match test.run(&registry, &store, &policy) {
+                    Ok(()) => eprintln!("tlb:   ok    {}", test.contract),
+                    Err(why) => {
+                        failed += 1;
+                        eprintln!("tlb:   FAIL  {}: {why}", test.contract);
+                    }
+                }
+            }
+            let untested = registry
+                .endpoints()
+                .iter()
+                .filter(|e| !dir.join(format!("{}.test.yaml", e.contract.id)).exists())
+                .count();
+            eprintln!(
+                "tlb: {} of {} test(s) passed; {untested} contract(s) have no test",
+                files.len() - failed,
+                files.len()
+            );
+            if failed > 0 {
+                bail!("{failed} test(s) failed");
+            }
+            Ok(())
+        }
+        Cmd::Token {
+            sub,
+            role,
+            ttl,
+            token_secret,
+        } => {
+            let tokens = Tokens::new(&token_secret).map_err(|e| anyhow!("{e}"))?;
+            let mut claims = serde_json::json!({ "sub": sub, "exp": tlb::auth::now() + ttl });
+            if let Some(role) = role {
+                claims["role"] = role.into();
+            }
+            println!("{}", tokens.sign(&claims));
+            Ok(())
+        }
         Cmd::Serve {
             place,
             host,
@@ -136,7 +221,12 @@ async fn main() -> Result<()> {
             explore,
             tud,
             tud_token,
+            token_secret,
         } => {
+            let policy = place.policy()?;
+            let tokens = token_secret
+                .map(|secret| Tokens::new(&secret).map_err(|e| anyhow!("{e}")))
+                .transpose()?;
             if explore {
                 // The first contract of a new application has no folder to go into yet.
                 std::fs::create_dir_all(place.contracts())?;
@@ -151,11 +241,7 @@ async fn main() -> Result<()> {
                     "tlb: exploring: a request with no contract is compiled by TUD at {tud} (database {})",
                     status["database"]["name"].as_str().unwrap_or("?")
                 );
-                Some(Explore::new(
-                    Box::new(compiler),
-                    place.contracts(),
-                    place.dir.join("tlb").join("app.md"),
-                ))
+                Some(Explore::new(Box::new(compiler), place.tlb()))
             } else {
                 None
             };
@@ -175,7 +261,15 @@ async fn main() -> Result<()> {
                      connect can be anyone"
                 );
             }
-            let app = Arc::new(App::new(registry, store, dev_auth, explore));
+            if tokens.is_none() && !dev_auth {
+                eprintln!(
+                    "tlb: nobody can sign in: set TLB_TOKEN_SECRET to accept signed tokens"
+                );
+            }
+            let mut app = App::new(registry, store, dev_auth, explore);
+            app.policy = policy;
+            app.tokens = tokens;
+            let app = Arc::new(app);
             axum::serve(listener, server::router(app))
                 .with_graceful_shutdown(async {
                     let _ = tokio::signal::ctrl_c().await;
