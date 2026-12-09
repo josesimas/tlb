@@ -111,7 +111,15 @@ impl App {
             // The input doesn't fit. While exploring, a field the contract has never heard
             // of is a reason to extend it.
             Some(Err(e)) if e.code == "invalid_input" && self.explore.is_some() => {
-                return self.drifted(request, hints, e);
+                // Unless the path only fits by taking a name for an id: then it is a route
+                // nobody has compiled yet.
+                let named = self
+                    .registry()
+                    .find(&request.method, &request.path)
+                    .is_some_and(|(endpoint, _)| crate::explore::is_another_route(request, endpoint));
+                if !named {
+                    return self.drifted(request, hints, e);
+                }
             }
             Some(reply) => return reply.map(|r| (r, false)),
             None => {}

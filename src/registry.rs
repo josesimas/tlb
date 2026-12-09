@@ -97,7 +97,7 @@ impl Template {
     }
 
     /// Two templates that some path fits both of, whatever the parameters are called.
-    fn same_shape(&self, other: &Template) -> bool {
+    pub fn same_shape(&self, other: &Template) -> bool {
         self.segments.len() == other.segments.len()
             && self.segments.iter().zip(&other.segments).all(|pair| match pair {
                 (Segment::Literal(a), Segment::Literal(b)) => a == b,

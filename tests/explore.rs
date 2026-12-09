@@ -873,3 +873,36 @@ fn calls_are_noted_and_the_contracts_described() {
     assert_eq!(list["responses"]["200"]["content"]["application/json"]["schema"]["type"], "array");
     assert_eq!(list["security"], json!([{"bearer": []}]));
 }
+
+#[test]
+fn a_name_where_an_id_goes_is_a_route_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut get = select_plan("SELECT id, title, done FROM todos WHERE id = :id AND owner_id = :auth_user");
+    get["steps"][0]["expect"] = "one".into();
+    get["input"] = json!({"path": {"type": "object", "properties": {"id": {"type": "integer"}}}});
+    let mut summary = select_plan("SELECT count(*) AS total FROM todos WHERE owner_id = :auth_user");
+    summary["steps"][0]["expect"] = "one".into();
+    let w = world(dir.path(), vec![create_plan(), get, summary], None);
+    let serve = |path: &str| w.app.serve(&request("GET", path, Some(7), None), &Hints::default());
+    w.app
+        .serve(&request("POST", "/todos", Some(7), Some(json!({"title": "buy milk"}))), &Hints::default())
+        .unwrap();
+    assert_eq!(serve("/todos/1").unwrap().0.contract, "todos.get@1");
+
+    let (reply, compiled) = serve("/todos/summary").unwrap();
+    assert!(compiled);
+    assert_eq!(reply.contract, "todos.summary@1");
+    assert_eq!(reply.body, json!({"total": 1}));
+    // Both are there now, and each answers its own.
+    assert!(!serve("/todos/summary").unwrap().1);
+    assert_eq!(serve("/todos/1").unwrap().0.body["title"], "buy milk");
+    assert_eq!(w.seen.briefs.lock().unwrap().len(), 3);
+
+    // Frozen, a word for an id is still just a bad id.
+    let store = SqliteStore::open(&w.db).unwrap();
+    std::fs::remove_file(w.contracts.join("todos.summary.yaml")).unwrap();
+    let registry = Registry::load(&w.contracts, &store).unwrap();
+    let frozen = App::new(registry, store, true, None);
+    let e = frozen.serve(&request("GET", "/todos/summary", Some(7), None), &Hints::default()).unwrap_err();
+    assert_eq!((e.status, e.code), (422, "invalid_input"));
+}

@@ -22,6 +22,15 @@ use crate::verify::{self, SavedTest, Subject};
 /// What TLB asks of every plan, sent ahead of the application's own rules.
 const STANDING_RULES: &str = "Declare a column that holds true or false as BOOLEAN, not INTEGER (SQLite stores 1 and 0 either way). The backend answers a BOOLEAN column as true or false.";
 
+/// Whether the request reads as a route of its own rather than as a call of `endpoint`:
+/// `/todos/summary` when only `/todos/{id}` exists. A word where an id goes is a name.
+pub fn is_another_route(request: &Request, endpoint: &Endpoint) -> bool {
+    Shape::of(request)
+        .ok()
+        .and_then(|shape| crate::registry::Template::parse(&shape.template).ok())
+        .is_some_and(|template| !template.same_shape(&endpoint.template))
+}
+
 thread_local! {
     /// Whether the call this thread is serving asked the compiler for anything, which makes
     /// its time the model's and not the endpoint's.
@@ -149,7 +158,10 @@ impl Explore {
         let _one_at_a_time = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         // Someone else may have compiled this route, or extended it, while we waited.
         let previous = match previous {
-            None if read(&app.registry).find(&request.method, &request.path).is_some() => {
+            None if read(&app.registry)
+                .find(&request.method, &request.path)
+                .is_some_and(|(endpoint, _)| !is_another_route(request, endpoint)) =>
+            {
                 return Ok(());
             }
             None => None,
