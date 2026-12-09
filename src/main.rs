@@ -4,6 +4,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 
+use tlb::compiler::HttpTud;
+use tlb::explore::Explore;
 use tlb::registry::Registry;
 use tlb::server::{self, App};
 use tlb::store::SqliteStore;
@@ -31,6 +33,16 @@ enum Cmd {
         /// reach: anyone who can connect can be anyone.
         #[arg(long)]
         dev_auth: bool,
+        /// Compile a contract for a request that has none, by asking TUD. Without this a
+        /// request with no contract is a 404 and no model is ever involved.
+        #[arg(long)]
+        explore: bool,
+        /// Where `tud serve` answers, for --explore.
+        #[arg(long, default_value = "http://127.0.0.1:7883")]
+        tud: String,
+        /// The token `tud serve` was started with.
+        #[arg(long, env = "TUD_TOKEN", hide_env_values = true)]
+        tud_token: Option<String>,
     },
     /// Check the contracts against the database and list them.
     Check {
@@ -50,13 +62,17 @@ struct Place {
 }
 
 impl Place {
+    fn contracts(&self) -> PathBuf {
+        self.dir.join("tlb").join("contracts")
+    }
+
     fn open(&self) -> Result<(Registry, SqliteStore)> {
         let db = match &self.db {
             Some(db) => db.clone(),
             None => only_database(&self.dir)?,
         };
         let store = SqliteStore::open(&db).map_err(|e| anyhow!("{e}"))?;
-        let registry = Registry::load(&self.dir.join("tlb").join("contracts"), &store)?;
+        let registry = Registry::load(&self.contracts(), &store)?;
         Ok((registry, store))
     }
 }
@@ -117,8 +133,32 @@ async fn main() -> Result<()> {
             host,
             port,
             dev_auth,
+            explore,
+            tud,
+            tud_token,
         } => {
+            if explore {
+                // The first contract of a new application has no folder to go into yet.
+                std::fs::create_dir_all(place.contracts())?;
+            }
             let (registry, store) = place.open()?;
+            let explore = if explore {
+                let token = tud_token
+                    .ok_or_else(|| anyhow!("--explore needs TUD's token (--tud-token or TUD_TOKEN)"))?;
+                let compiler = HttpTud::new(&tud, &token);
+                let status = compiler.status().map_err(|e| anyhow!("{e}"))?;
+                eprintln!(
+                    "tlb: exploring: a request with no contract is compiled by TUD at {tud} (database {})",
+                    status["database"]["name"].as_str().unwrap_or("?")
+                );
+                Some(Explore::new(
+                    Box::new(compiler),
+                    place.contracts(),
+                    place.dir.join("tlb").join("app.md"),
+                ))
+            } else {
+                None
+            };
             let listener = tokio::net::TcpListener::bind((host.as_str(), port))
                 .await
                 .with_context(|| format!("can't listen on {host}:{port}"))?;
@@ -135,11 +175,7 @@ async fn main() -> Result<()> {
                      connect can be anyone"
                 );
             }
-            let app = Arc::new(App {
-                registry,
-                store,
-                dev_auth,
-            });
+            let app = Arc::new(App::new(registry, store, dev_auth, explore));
             axum::serve(listener, server::router(app))
                 .with_graceful_shutdown(async {
                     let _ = tokio::signal::ctrl_c().await;

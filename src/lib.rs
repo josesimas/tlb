@@ -1,9 +1,12 @@
-//! TLB, the living backend. Phase 0: contracts written by hand, served from a TUD database
-//! with no model and no TUD process. See docs/DESIGN.md.
+//! TLB, the living backend. Contracts are served from a TUD database with no model and no TUD
+//! process; in explore mode a request with no contract has one compiled for it by TUD.
+//! See docs/DESIGN.md.
 
+pub mod compiler;
 pub mod contract;
 pub mod error;
 pub mod executor;
+pub mod explore;
 pub mod registry;
 pub mod server;
 pub mod store;

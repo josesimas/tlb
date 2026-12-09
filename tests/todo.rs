@@ -28,11 +28,7 @@ fn app(dir: &Path, dev_auth: bool) -> Router {
     let store = SqliteStore::open(&db).unwrap();
     let registry = Registry::load(&example.join("tlb/contracts"), &store).unwrap();
     assert_eq!(registry.endpoints().len(), 6);
-    server::router(Arc::new(App {
-        registry,
-        store,
-        dev_auth,
-    }))
+    server::router(Arc::new(App::new(registry, store, dev_auth, None)))
 }
 
 /// Sends one request and gives the status, the contract that answered and the body.

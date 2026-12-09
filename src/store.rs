@@ -72,6 +72,8 @@ pub struct StatementInfo {
     pub read_only: bool,
     /// The columns of its rows.
     pub columns: Vec<String>,
+    /// Those of them that come straight from a table column declared BOOLEAN.
+    pub booleans: Vec<String>,
 }
 
 /// A connection and the switch of its guard. The guard is on while a contract's statements are
@@ -224,10 +226,19 @@ impl SqliteStore {
                             }
                         }
                     }
+                    let booleans = stmt
+                        .columns()
+                        .filter(|c| {
+                            c.decl_type()
+                                .is_some_and(|t| t.to_ascii_uppercase().contains("BOOL"))
+                        })
+                        .map(|c| c.name().to_string())
+                        .collect();
                     Ok(StatementInfo {
                         params,
                         read_only: stmt.readonly(),
                         columns: stmt.column_names().map(|c| c.to_string()).collect(),
+                        booleans,
                     })
                 })
                 .map_err(|e| match e {
@@ -585,6 +596,7 @@ pub(crate) mod tests {
         assert_eq!(info[0].params, ["done", "id"]);
         assert!(!info[0].read_only);
         assert_eq!(info[0].columns, ["id", "done"]);
+        assert!(info[0].booleans.is_empty());
         assert!(store.check(&[step("SELECT ?1", Expect::Many)]).is_err());
         assert!(
             store
@@ -592,6 +604,30 @@ pub(crate) mod tests {
                 .is_err()
         );
         assert!(store.check(&[step("SELECT ';' ; ", Expect::Many)]).is_ok());
+    }
+
+    #[test]
+    fn check_finds_columns_declared_boolean() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = database(dir.path());
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("ALTER TABLE todos ADD COLUMN urgent BOOLEAN NOT NULL DEFAULT 0")
+            .unwrap();
+        let store = SqliteStore::open(&path).unwrap();
+        let info = store
+            .check(&[
+                step("SELECT id, urgent, done FROM todos", Expect::Many),
+                step(
+                    "UPDATE todos SET urgent = 1 WHERE id = :id RETURNING id, urgent",
+                    Expect::One,
+                ),
+                step("SELECT urgent AS hurry, urgent + 0 AS sum FROM todos", Expect::Many),
+            ])
+            .unwrap();
+        assert_eq!(info[0].booleans, ["urgent"]);
+        assert_eq!(info[1].booleans, ["urgent"]);
+        assert_eq!(info[2].booleans, ["hurry"]);
     }
 
     #[test]

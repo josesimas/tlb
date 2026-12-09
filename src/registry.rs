@@ -76,6 +76,14 @@ impl Template {
         Some(values)
     }
 
+    /// The first fixed segment, which names what the route is about.
+    pub fn first_literal(&self) -> Option<&str> {
+        self.segments.iter().find_map(|s| match s {
+            Segment::Literal(text) => Some(text.as_str()),
+            Segment::Param(_) => None,
+        })
+    }
+
     fn literals(&self) -> usize {
         self.segments
             .iter()
@@ -102,7 +110,8 @@ fn split(path: &str) -> impl Iterator<Item = &str> {
         .filter(|s| !s.is_empty())
 }
 
-fn is_name(s: &str) -> bool {
+/// Letters, digits and `_`, not starting with a digit: something SQL can bind.
+pub fn is_name(s: &str) -> bool {
     let mut chars = s.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -204,9 +213,12 @@ impl Registry {
     }
 
     /// Checks a contract and adds it.
-    pub fn add(&mut self, mut contract: Contract, store: &SqliteStore) -> Result<()> {
-        contract.route.method = contract.route.method.to_ascii_uppercase();
-        let endpoint = check(contract, store)?;
+    pub fn add(&mut self, contract: Contract, store: &SqliteStore) -> Result<()> {
+        self.insert(Endpoint::new(contract, store)?)
+    }
+
+    /// Adds a contract that was checked, unless another already answers its route.
+    pub fn insert(&mut self, endpoint: Endpoint) -> Result<()> {
         let c = &endpoint.contract;
         for other in &self.endpoints {
             if other.contract.id == c.id {
@@ -228,6 +240,11 @@ impl Registry {
         Ok(())
     }
 
+    /// Whether a contract has this id.
+    pub fn has(&self, id: &str) -> bool {
+        self.endpoints.iter().any(|e| e.contract.id == id)
+    }
+
     pub fn endpoints(&self) -> &[Endpoint] {
         &self.endpoints
     }
@@ -240,6 +257,15 @@ impl Registry {
             .filter(|e| e.contract.state.served() && e.contract.route.method == method)
             .filter_map(|e| e.template.matches(path).map(|values| (e, values)))
             .max_by_key(|(e, _)| e.template.literals())
+    }
+}
+
+impl Endpoint {
+    /// Checks a contract against the database: its statements prepare under the guard and bind
+    /// only what exists, and its output names only what the steps give.
+    pub fn new(mut contract: Contract, store: &SqliteStore) -> Result<Endpoint> {
+        contract.route.method = contract.route.method.to_ascii_uppercase();
+        check(contract, store)
     }
 }
 

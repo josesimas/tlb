@@ -1,6 +1,7 @@
 //! The gateway: one catch-all route in front of the executor.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -11,6 +12,7 @@ use serde_json::Value;
 
 use crate::error::ApiError;
 use crate::executor::{self, Reply, Request};
+use crate::explore::{Explore, Hints};
 use crate::registry::Registry;
 use crate::store::SqliteStore;
 
@@ -19,12 +21,99 @@ use crate::store::SqliteStore;
 pub const DEV_USER_HEADER: &str = "tlb-dev-user";
 /// Names the contract that answered.
 pub const CONTRACT_HEADER: &str = "tlb-contract";
+/// Set on the answer to the call that made its contract.
+pub const COMPILED_HEADER: &str = "tlb-compiled";
+/// One sentence on what a call should do. Only read when the call has no contract yet.
+pub const INTENT_HEADER: &str = "tlb-intent";
+/// The JSON Schema of the response a call expects. Only read when it has no contract yet.
+pub const RETURNS_HEADER: &str = "tlb-returns";
+
+/// How long a served write waits for a compilation to end before it is told to come back.
+const GATE_WAIT: Duration = Duration::from_secs(30);
 
 pub struct App {
-    pub registry: Registry,
+    pub registry: RwLock<Registry>,
     pub store: SqliteStore,
     /// Trust the `TLB-Dev-User` header as the caller's identity.
     pub dev_auth: bool,
+    /// Compiles a contract on a miss. None: frozen, and a miss is a 404.
+    pub explore: Option<Explore>,
+    /// Served writes hold this shared; a compilation holds it alone.
+    pub gate: RwLock<()>,
+}
+
+impl App {
+    pub fn new(registry: Registry, store: SqliteStore, dev_auth: bool, explore: Option<Explore>) -> App {
+        App {
+            registry: RwLock::new(registry),
+            store,
+            dev_auth,
+            explore,
+            gate: RwLock::new(()),
+        }
+    }
+
+    fn registry(&self) -> RwLockReadGuard<'_, Registry> {
+        self.registry.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Answers a request from its contract, compiling one first if there is none and this is
+    /// explore mode. The flag says whether this call made the contract.
+    pub fn serve(&self, request: &Request, hints: &Hints) -> Result<(Reply, bool), ApiError> {
+        if let Some(reply) = self.serve_known(request) {
+            return reply.map(|r| (r, false));
+        }
+        let Some(explore) = &self.explore else {
+            return Err(ApiError::unknown_route(&request.method, &request.path));
+        };
+        explore.compile(self, request, hints)?;
+        // The same path every later call takes, so the first answer and the hundredth come
+        // from the same code.
+        match self.serve_known(request) {
+            Some(reply) => reply.map(|r| (r, true)),
+            None => Err(ApiError::internal("The new endpoint doesn't answer its own route.")),
+        }
+    }
+
+    /// None if no contract answers the request.
+    fn serve_known(&self, request: &Request) -> Option<Result<Reply, ApiError>> {
+        // Whether it writes is looked up first and the registry let go, so that nothing waits
+        // at the gate while holding the registry a compilation needs.
+        let writes = {
+            let registry = self.registry();
+            let (endpoint, _) = registry.find(&request.method, &request.path)?;
+            !endpoint.read_only
+        };
+        let _gate = if writes {
+            match self.wait_at_gate() {
+                Ok(gate) => Some(gate),
+                Err(e) => return Some(Err(e)),
+            }
+        } else {
+            None
+        };
+        Some(executor::run(&self.registry(), &self.store, request))
+    }
+
+    fn wait_at_gate(&self) -> Result<RwLockReadGuard<'_, ()>, ApiError> {
+        let started = Instant::now();
+        loop {
+            match self.gate.try_read() {
+                Ok(gate) => return Ok(gate),
+                Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) if started.elapsed() < GATE_WAIT => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => {
+                    return Err(ApiError::new(
+                        503,
+                        "compiling",
+                        "An endpoint is being compiled. Try again shortly.",
+                    ));
+                }
+            }
+        }
+    }
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -43,12 +132,23 @@ async fn handle(
         Ok(request) => request,
         Err(e) => return error(e),
     };
-    // SQLite calls block, so they stay off the threads that serve connections.
-    let work = tokio::task::spawn_blocking(move || {
-        executor::run(&app.registry, &app.store, &request)
-    });
+    let hints = match hints(&headers) {
+        Ok(hints) => hints,
+        Err(e) => return error(e),
+    };
+    // SQLite calls block, and a compilation waits on a model, so both stay off the threads
+    // that serve connections.
+    let work = tokio::task::spawn_blocking(move || app.serve(&request, &hints));
     match work.await {
-        Ok(Ok(reply)) => answer(reply),
+        Ok(Ok((reply, compiled))) => {
+            let mut response = answer(reply);
+            if compiled {
+                response
+                    .headers_mut()
+                    .insert(COMPILED_HEADER, HeaderValue::from_static("true"));
+            }
+            response
+        }
         Ok(Err(e)) => error(e),
         Err(_) => error(ApiError::internal("The endpoint failed.")),
     }
@@ -87,6 +187,26 @@ fn request(
         query: parse_query(query.unwrap_or_default())?,
         body,
         user,
+    })
+}
+
+fn hints(headers: &HeaderMap) -> Result<Hints, ApiError> {
+    let text = |name: &str| -> Result<Option<&str>, ApiError> {
+        headers
+            .get(name)
+            .map(|v| v.to_str().map(str::trim))
+            .transpose()
+            .map_err(|_| ApiError::bad_request(format!("The {name} header isn't text.")))
+    };
+    let returns = match text(RETURNS_HEADER)? {
+        Some(schema) => Some(serde_json::from_str::<Value>(schema).map_err(|e| {
+            ApiError::bad_request(format!("The {RETURNS_HEADER} header isn't JSON: {e}"))
+        })?),
+        None => None,
+    };
+    Ok(Hints {
+        intent: text(INTENT_HEADER)?.filter(|s| !s.is_empty()).map(String::from),
+        returns,
     })
 }
 
