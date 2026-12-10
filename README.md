@@ -40,6 +40,26 @@ Without `--explore`, TLB is frozen: it serves the contracts in `tlb/contracts` f
 file, needs neither TUD nor a model, and answers 404 to anything else. `tlb check` checks the
 contracts against the database without serving.
 
+`TUD_TOKEN` is a secret you make up. `tud serve` can change the schema and spends your model
+login, so it only answers callers that send the token; TLB reads the same variable and sends it.
+It only has to be the same on both sides (`--tud-token` passes it to TLB instead). Started
+without one, `tud serve` makes one up and prints it. A frozen TLB never calls TUD and needs none.
+
+### Several apps on one machine
+
+An app is one folder: its SQLite file and its `tlb/` contracts. Each gets its own `tud` and
+`tlb`, and the pairs only need different ports. The first can keep the defaults (7883 and
+7884); a second, in its own folder:
+
+```console
+$ tud serve --port 7893 &
+$ tlb serve --explore --dev-auth --port 7894 --tud http://127.0.0.1:7893
+```
+
+Point each `tlb` at the `tud` that serves the same database: another app's TUD would compile
+against the wrong tables. The pairs can share a `TUD_TOKEN` or each have their own. Frozen apps
+need no TUD, so in production it is one `tlb serve --port N` per app.
+
 ### Who is calling
 
 `--dev-auth` trusts the `TLB-Dev-User` header (and `TLB-Dev-Role`), which is only fit for a
