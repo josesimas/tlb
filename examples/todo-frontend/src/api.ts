@@ -90,10 +90,14 @@ export class Api {
   }
 
   list(filter: "all" | "open" | "done"): Promise<Todo[]> {
+    // Left out for "all", so the first call compiles the plain list and the filter extends it.
+    // The intent only mentions done when it is sent: the compiler can bind only what it sees.
+    const all = filter === "all";
     return this.call<Todo[]>("GET", "/todos", undefined, {
-      // Left out for "all", so the first call compiles the plain list and the filter extends it.
-      query: { done: filter === "all" ? undefined : filter === "done" },
-      intent: "my todos, newest first; done filters them when it is given",
+      query: { done: all ? undefined : filter === "done" },
+      intent: all
+        ? "my todos, newest first"
+        : "my todos, newest first; done, when it is given, keeps only the todos whose done flag matches it",
       returns: { type: "array", items: TODO },
     });
   }
